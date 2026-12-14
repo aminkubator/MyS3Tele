@@ -47,6 +47,11 @@ CREATE TABLE IF NOT EXISTS parts (
 );
 CREATE INDEX IF NOT EXISTS parts_blob ON parts(blob);
 CREATE TABLE IF NOT EXISTS access_keys (access_key TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS key_buckets (
+    access_key TEXT NOT NULL REFERENCES access_keys(access_key) ON DELETE CASCADE,
+    bucket TEXT NOT NULL,
+    PRIMARY KEY (access_key, bucket)
+);
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
@@ -91,6 +96,8 @@ pub struct AccessKey {
     pub access_key: String,
     pub name: String,
     pub created: i64,
+    /// Buckets this key may use; empty means every bucket.
+    pub buckets: Vec<String>,
 }
 
 #[derive(Default)]
@@ -393,19 +400,44 @@ impl Meta {
         .await
     }
 
-    /// Records an app key. Its secret is derived (see `auth`), so none is stored.
-    pub async fn create_key(&self, access_key: &str, name: &str) -> Result<()> {
+    /// Records an app key limited to `buckets` (empty: every bucket). Its secret is
+    /// derived (see `auth`), so none is stored.
+    pub async fn create_key(&self, access_key: &str, name: &str, buckets: &[String]) -> Result<()> {
         let conn = self.conn.lock().await;
-        conn.execute("INSERT INTO access_keys VALUES (?1, ?2, ?3)", params![access_key, name, now()]).await?;
-        Ok(())
+        let tx = conn.transaction().await?;
+        tx.execute("INSERT INTO access_keys VALUES (?1, ?2, ?3)", params![access_key, name, now()]).await?;
+        for bucket in buckets {
+            tx.execute("INSERT OR IGNORE INTO key_buckets VALUES (?1, ?2)", params![access_key, bucket.as_str()]).await?;
+        }
+        tx.commit().await
     }
 
     pub async fn keys(&self) -> Result<Vec<AccessKey>> {
         let conn = self.conn.lock().await;
-        rows(&conn, "SELECT access_key, name, created FROM access_keys ORDER BY created, access_key", (), |r| {
-            Ok(AccessKey { access_key: r.get(0)?, name: r.get(1)?, created: r.get(2)? })
+        // Bucket names cannot contain ',' (S3 naming rules), so it is a safe separator.
+        let sql = "SELECT k.access_key, k.name, k.created, COALESCE(GROUP_CONCAT(b.bucket, ','), '') \
+                   FROM access_keys k LEFT JOIN key_buckets b USING (access_key) \
+                   GROUP BY k.access_key ORDER BY k.created, k.access_key";
+        rows(&conn, sql, (), |r| {
+            let joined: String = r.get(3)?;
+            let mut buckets: Vec<String> = joined.split(',').filter(|b| !b.is_empty()).map(str::to_owned).collect();
+            buckets.sort();
+            Ok(AccessKey { access_key: r.get(0)?, name: r.get(1)?, created: r.get(2)?, buckets })
         })
         .await
+    }
+
+    /// Buckets `access_key` is limited to; empty for unrestricted keys (and the root key).
+    pub async fn key_buckets(&self, access_key: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().await;
+        rows(&conn, "SELECT bucket FROM key_buckets WHERE access_key = ?1", params![access_key], |r| r.get(0)).await
+    }
+
+    pub async fn key_allows(&self, access_key: &str, bucket: &str) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        let sql = "SELECT NOT EXISTS(SELECT 1 FROM key_buckets WHERE access_key = ?1) \
+                   OR EXISTS(SELECT 1 FROM key_buckets WHERE access_key = ?1 AND bucket = ?2)";
+        exists(&conn, sql, params![access_key, bucket]).await
     }
 
     pub async fn key_exists(&self, access_key: &str) -> Result<bool> {
@@ -474,8 +506,16 @@ mod tests {
     #[tokio::test]
     async fn access_keys_and_stats() {
         let meta = db_with(&["a", "b"]).await;
-        meta.create_key("AK1", "laravel").await.unwrap();
-        assert!(meta.create_key("AK1", "dup").await.is_err());
+        meta.create_key("AK1", "laravel", &[]).await.unwrap();
+        assert!(meta.create_key("AK1", "dup", &["x".into()]).await.is_err(), "failed insert leaves no bucket rows");
+        assert!(meta.key_allows("AK1", "anything").await.unwrap());
+        meta.create_key("AK2", "hono", &["pics".into(), "docs".into()]).await.unwrap();
+        assert!(meta.key_allows("AK2", "pics").await.unwrap());
+        assert!(!meta.key_allows("AK2", "other").await.unwrap());
+        assert_eq!(meta.keys().await.unwrap()[1].buckets, ["docs", "pics"]);
+        assert!(meta.keys().await.unwrap()[0].buckets.is_empty());
+        meta.delete_key("AK2").await.unwrap();
+        assert!(meta.key_buckets("AK2").await.unwrap().is_empty(), "rows go with the key");
         assert!(meta.key_exists("AK1").await.unwrap());
         assert_eq!(meta.keys().await.unwrap()[0].name, "laravel");
         // A copy shares its blob, so it adds an object but no stored bytes.

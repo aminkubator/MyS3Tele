@@ -238,20 +238,22 @@ async function renderKeys() {
   const rows = keys.map((k) => el("tr", {},
     el("td", { textContent: k.name }),
     el("td", { textContent: k.access_key }),
+    el("td", { textContent: k.buckets.length ? k.buckets.join(", ") : "All buckets" }),
     el("td", { textContent: formatDate(k.created * 1000) }),
     el("td", { className: "num" }, dangerButton("Revoke", async () => {
       if (!confirm(`Revoke "${k.name}"? Apps using ${k.access_key} stop working immediately.`)) return;
       await api("DELETE", `/api/keys/${encodeURIComponent(k.access_key)}`);
       await renderKeys();
     }))));
-  $("keys").replaceChildren(...orEmpty(rows, 4, "No app keys yet."));
+  $("keys").replaceChildren(...orEmpty(rows, 5, "No app keys yet."));
 }
 
 $("key-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const name = new FormData(e.target).get("name");
+  const form = new FormData(e.target);
+  const buckets = String(form.get("buckets")).split(",").map((b) => b.trim()).filter(Boolean);
   try {
-    const key = await api("POST", "/api/keys", { name });
+    const key = await api("POST", "/api/keys", { name: form.get("name"), buckets });
     e.target.reset();
     await renderKeys();
     $("new-access").textContent = key.access_key;

@@ -72,6 +72,8 @@ Buka `http://127.0.0.1:9001` dan login dengan root key. Menu:
 
 - **Browser**: buat/hapus bucket, jelajahi folder, upload (satu PUT per file, maksimal 5 GiB), download, hapus objek.
 - **Access Keys**: buat satu key per aplikasi dan cabut kapan saja. Secret ditampilkan sekali saat dibuat.
+  Key bisa dibatasi ke daftar bucket tertentu (kosong = semua bucket). Key terbatas hanya bisa membaca, menulis, dan membuat bucket di daftarnya,
+  ListBuckets hanya menampilkan bucket miliknya, dan CopyObject dari bucket lain ditolak. Batasan dipilih saat key dibuat; untuk mengubahnya, buat key baru lalu cabut yang lama.
   Secret tidak disimpan: nilainya `HMAC-SHA256(MYS3_SECRET_KEY, access key)`, jadi DB yang bocor tidak membocorkan secret.
   Akibatnya, **mengganti `MYS3_SECRET_KEY` mengganti semua secret app key**.
 - **Status**: backend, jumlah bucket/objek, total ukuran, multipart yang belum selesai, ukuran DB.

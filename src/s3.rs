@@ -291,8 +291,15 @@ impl S3 for Gateway {
         Ok(S3Response::new(HeadBucketOutput::default()))
     }
 
-    async fn list_buckets(&self, _req: S3Request<ListBucketsInput>) -> S3Result<S3Response<ListBucketsOutput>> {
-        let buckets = self.meta.list_buckets().await.map_err(internal)?;
+    async fn list_buckets(&self, req: S3Request<ListBucketsInput>) -> S3Result<S3Response<ListBucketsOutput>> {
+        let mut buckets = self.meta.list_buckets().await.map_err(internal)?;
+        // A key limited to some buckets must not learn the names of the others.
+        if let Some(creds) = &req.credentials {
+            let allowed = self.meta.key_buckets(&creds.access_key).await.map_err(internal)?;
+            if !allowed.is_empty() {
+                buckets.retain(|(name, _)| allowed.contains(name));
+            }
+        }
         let buckets = buckets
             .into_iter()
             .map(|(name, created)| Bucket { name: Some(name), creation_date: Some(timestamp(created)), ..Default::default() })

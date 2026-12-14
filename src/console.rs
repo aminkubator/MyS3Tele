@@ -281,27 +281,48 @@ impl Console {
             .keys()
             .await?
             .into_iter()
-            .map(|k| json!({ "access_key": k.access_key, "name": k.name, "created": k.created }))
+            .map(|k| {
+                json!({
+                    "access_key": k.access_key,
+                    "name": k.name,
+                    "created": k.created,
+                    "buckets": k.buckets,
+                })
+            })
             .collect();
         Ok(json_resp(StatusCode::OK, Value::Array(keys)))
     }
 
     async fn create_key(&self, req: Request<Body>) -> crate::meta::Result<Resp> {
-        let name = read_json(req)
-            .await
-            .and_then(|b| b.get("name")?.as_str().map(|n| n.trim().to_owned()));
-        let Some(name) = name.filter(|n| valid_name(n)) else {
+        let body = read_json(req).await.unwrap_or_default();
+        let Some(name) = body
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| valid_name(n))
+        else {
             return Ok(error(
                 StatusCode::BAD_REQUEST,
                 "name must be 1-64 printable characters",
             ));
         };
+        let Some(buckets) = bucket_list(body.get("buckets")) else {
+            return Ok(error(
+                StatusCode::BAD_REQUEST,
+                "buckets must be a list of up to 100 valid bucket names",
+            ));
+        };
         let access_key = KeyAuth::new_access_key();
-        self.meta.create_key(&access_key, &name).await?;
+        self.meta.create_key(&access_key, name, &buckets).await?;
         let secret_key = self.auth.secret_for(&access_key);
         Ok(json_resp(
             StatusCode::CREATED,
-            json!({ "access_key": access_key, "secret_key": secret_key, "name": name }),
+            json!({
+                "access_key": access_key,
+                "secret_key": secret_key,
+                "name": name,
+                "buckets": buckets,
+            }),
         ))
     }
 
@@ -312,6 +333,21 @@ impl Console {
             error(StatusCode::NOT_FOUND, "no such key")
         })
     }
+}
+
+/// Optional list of bucket names (missing or empty: every bucket), deduplicated and sorted.
+fn bucket_list(value: Option<&Value>) -> Option<Vec<String>> {
+    let Some(value) = value else {
+        return Some(Vec::new());
+    };
+    let items = value.as_array().filter(|a| a.len() <= 100)?;
+    let mut names = items
+        .iter()
+        .map(|v| v.as_str().filter(|n| s3s::path::check_bucket_name(n)).map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    names.sort();
+    names.dedup();
+    Some(names)
 }
 
 async fn read_json(req: Request<Body>) -> Option<Value> {
@@ -410,7 +446,13 @@ mod tests {
             .to_owned();
         let cookie = set.split(';').next().unwrap();
 
-        for bad in [r#"{"name":""}"#, r#"{"name":"a\u0007"}"#, "nope"] {
+        for bad in [
+            r#"{"name":""}"#,
+            r#"{"name":"a\u0007"}"#,
+            "nope",
+            r#"{"name":"x","buckets":["Bad_Name"]}"#,
+            r#"{"name":"x","buckets":"pics"}"#,
+        ] {
             assert_eq!(
                 c.handle(req(Method::POST, "/api/keys", Some(cookie), bad))
                     .await

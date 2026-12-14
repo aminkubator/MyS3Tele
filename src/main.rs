@@ -92,7 +92,8 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
     let console = Arc::new(console::Console::new(gateway.clone(), Arc::clone(&auth), backend, db_path));
     let service = {
         let mut b = S3ServiceBuilder::new(gateway);
-        b.set_auth(SharedAuth(auth));
+        b.set_auth(auth::Shared(Arc::clone(&auth)));
+        b.set_access(auth::Shared(auth));
         b.build()
     };
     let console_service = service_fn(move |req: Request<Incoming>| {
@@ -111,16 +112,6 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
     }
     info!("shutting down");
     Ok(())
-}
-
-/// `S3ServiceBuilder::set_auth` takes ownership; the console shares the same `KeyAuth`.
-struct SharedAuth(Arc<auth::KeyAuth>);
-
-#[async_trait::async_trait]
-impl s3s::auth::S3Auth for SharedAuth {
-    async fn get_secret_key(&self, access_key: &str) -> s3s::S3Result<s3s::auth::SecretKey> {
-        self.0.get_secret_key(access_key).await
-    }
 }
 
 async fn accept_loop<S>(listener: TcpListener, service: S)

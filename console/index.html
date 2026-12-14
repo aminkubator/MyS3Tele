@@ -46,12 +46,12 @@
     <section id="view-keys" hidden>
       <h2>Access Keys</h2>
       <p>Give each app its own key, so one leaked key can be revoked without touching the others. The root key from the environment always works and is not listed.</p>
-      <form id="key-form" class="tools"><input name="name" placeholder="app name, e.g. laravel-prod" maxlength="64" required><button>Create key</button></form>
+      <form id="key-form" class="tools"><input name="name" placeholder="app name, e.g. laravel-prod" maxlength="64" required><input name="buckets" placeholder="buckets, comma-separated (empty = all)" size="34"><button>Create key</button></form>
       <div id="new-key" class="card" hidden>
         <strong>Copy the secret now: it is shown only once.</strong>
         <dl><dt>Access key</dt><dd id="new-access"></dd><dt>Secret key</dt><dd id="new-secret"></dd></dl>
       </div>
-      <table><thead><tr><th>Name</th><th>Access key</th><th>Created</th><th></th></tr></thead><tbody id="keys"></tbody></table>
+      <table><thead><tr><th>Name</th><th>Access key</th><th>Buckets</th><th>Created</th><th></th></tr></thead><tbody id="keys"></tbody></table>
     </section>
 
     <section id="view-status" hidden>

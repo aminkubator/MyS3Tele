@@ -7,8 +7,11 @@
 use std::sync::Arc;
 
 use hmac::{Hmac, KeyInit, Mac};
+use s3s::access::{S3Access, S3AccessContext};
 use s3s::auth::{S3Auth, SecretKey};
-use s3s::{S3Result, s3_error};
+use s3s::dto::{CopyObjectInput, CopySource};
+use s3s::path::S3Path;
+use s3s::{S3Request, S3Result, s3_error};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tracing::warn;
@@ -70,6 +73,57 @@ impl KeyAuth {
             .to_ascii_uppercase();
         format!("MYS3{}", &id[..16])
     }
+
+    /// The root key and unrestricted app keys may use any bucket; restricted keys only theirs.
+    pub async fn allows(&self, access_key: &str, bucket: &str) -> S3Result<()> {
+        if eq(access_key, &self.root_access) {
+            return Ok(());
+        }
+        match self.meta.key_allows(access_key, bucket).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(s3_error!(AccessDenied, "this access key may not use this bucket")),
+            Err(e) => {
+                warn!("bucket permission lookup failed: {e}");
+                Err(s3_error!(InternalError))
+            }
+        }
+    }
+}
+
+/// Hands one `KeyAuth` to s3s as both signature check and access check (s3s owns each).
+pub struct Shared(pub Arc<KeyAuth>);
+
+#[async_trait::async_trait]
+impl S3Auth for Shared {
+    async fn get_secret_key(&self, access_key: &str) -> S3Result<SecretKey> {
+        self.0.get_secret_key(access_key).await
+    }
+}
+
+#[async_trait::async_trait]
+impl S3Access for Shared {
+    async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
+        let Some(creds) = cx.credentials() else {
+            return Err(s3_error!(AccessDenied, "Signature is required"));
+        };
+        match cx.s3_path() {
+            // ListBuckets: the gateway filters the result per key.
+            S3Path::Root => Ok(()),
+            S3Path::Bucket { bucket } | S3Path::Object { bucket, .. } => {
+                self.0.allows(&creds.access_key, bucket).await
+            }
+        }
+    }
+
+    /// The copy source is a second bucket that the path does not show.
+    async fn copy_object(&self, req: &mut S3Request<CopyObjectInput>) -> S3Result<()> {
+        let (Some(creds), CopySource::Bucket { bucket, .. }) =
+            (&req.credentials, &req.input.copy_source)
+        else {
+            return Ok(());
+        };
+        self.0.allows(&creds.access_key, bucket).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -103,7 +157,7 @@ mod tests {
         let auth = auth().await;
         let key = KeyAuth::new_access_key();
         assert!(auth.get_secret_key(&key).await.is_err());
-        auth.meta.create_key(&key, "app").await.unwrap();
+        auth.meta.create_key(&key, "app", &[]).await.unwrap();
         assert_eq!(
             auth.get_secret_key(&key).await.unwrap().expose(),
             auth.secret_for(&key)
@@ -114,6 +168,17 @@ mod tests {
             auth.get_secret_key("root").await.unwrap().expose(),
             "root-secret-123456"
         );
+    }
+
+    #[tokio::test]
+    async fn restricted_keys_stay_in_their_buckets() {
+        let auth = auth().await;
+        auth.meta.create_key("ONE", "one", &["pics".into()]).await.unwrap();
+        auth.meta.create_key("ALL", "all", &[]).await.unwrap();
+        assert!(auth.allows("ONE", "pics").await.is_ok());
+        assert!(auth.allows("ONE", "docs").await.is_err());
+        assert!(auth.allows("ALL", "docs").await.is_ok());
+        assert!(auth.allows("root", "docs").await.is_ok());
     }
 
     #[tokio::test]
