@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS parts (
 );
 CREATE INDEX IF NOT EXISTS parts_blob ON parts(blob);
 CREATE TABLE IF NOT EXISTS access_keys (access_key TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
 /// One stored blob and its length; an object is the concatenation of its pieces.
@@ -416,6 +417,17 @@ impl Meta {
     pub async fn delete_key(&self, access_key: &str) -> Result<bool> {
         let conn = self.conn.lock().await;
         Ok(conn.execute("DELETE FROM access_keys WHERE access_key = ?1", params![access_key]).await? == 1)
+    }
+
+    pub async fn setting(&self, name: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().await;
+        Ok(rows(&conn, "SELECT value FROM settings WHERE name = ?1", params![name], |r| r.get(0)).await?.pop())
+    }
+
+    pub async fn set_setting(&self, name: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute("INSERT OR REPLACE INTO settings VALUES (?1, ?2)", params![name, value]).await?;
+        Ok(())
     }
 
     pub async fn stats(&self) -> Result<Stats> {

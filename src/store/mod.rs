@@ -1,6 +1,7 @@
 //! Pluggable blob backends. A backend stores opaque, immutable byte blobs and
 //! knows nothing about S3: buckets, keys, ETags and listings live in `meta`.
 
+pub mod crypt;
 pub mod local;
 pub mod telegram;
 

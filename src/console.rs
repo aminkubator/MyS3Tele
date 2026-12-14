@@ -35,7 +35,7 @@ pub struct Console {
     // shortcut: sessions live in memory, so a restart logs everyone out; fine for a single admin.
     sessions: Mutex<HashMap<String, Instant>>,
     started: Instant,
-    backend: &'static str,
+    backend: String,
     db_path: String,
 }
 
@@ -105,7 +105,7 @@ impl Console {
     pub fn new(
         gateway: Gateway,
         auth: Arc<KeyAuth>,
-        backend: &'static str,
+        backend: String,
         db_path: String,
     ) -> Self {
         let meta = Arc::clone(&gateway.meta);
@@ -336,7 +336,7 @@ mod tests {
             free_delay: Duration::ZERO,
         };
         let auth = Arc::new(KeyAuth::new(ROOT.0.into(), ROOT.1.into(), meta).unwrap());
-        Console::new(gateway, auth, "local", ":memory:".into())
+        Console::new(gateway, auth, "local".into(), ":memory:".into())
     }
 
     fn req(method: Method, path: &str, cookie: Option<&str>, body: &str) -> Request<Body> {

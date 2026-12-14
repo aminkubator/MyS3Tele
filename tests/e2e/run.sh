@@ -15,7 +15,7 @@ cargo build --quiet --manifest-path "$root/Cargo.toml"
 
 MYS3_BACKEND=local MYS3_LOCAL_DIR="$work/data" MYS3_DB="$work/meta.db" \
 MYS3_ACCESS_KEY=testkey MYS3_SECRET_KEY=testsecret123456 MYS3_ADDR="127.0.0.1:$port" MYS3_CONSOLE_ADDR="127.0.0.1:$console_port" \
-MYS3_FREE_DELAY_SECS=0 RUST_LOG=warn "$root/target/debug/mys3tele" serve >"$work/server.log" 2>&1 &
+MYS3_FREE_DELAY_SECS=0 MYS3_ENCRYPTION_KEY="$(head -c 32 /dev/urandom | base64)" RUST_LOG=warn "$root/target/debug/mys3tele" serve >"$work/server.log" 2>&1 &
 pid=$!
 for _ in $(seq 50); do (echo >"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.1; done
 

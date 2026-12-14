@@ -72,6 +72,10 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
     };
     let db_path = var_or("MYS3_DB", "mys3tele.db");
     let meta = Arc::new(meta::Meta::open(&db_path).await?);
+    let key = env::var("MYS3_ENCRYPTION_KEY").ok();
+    let required = backend == "telegram" && var_or("MYS3_ENCRYPTION", "on") != "off";
+    let (store, encrypted) = store::crypt::configure(store, &meta, key.as_deref(), required).await?;
+    let backend = if encrypted { format!("{backend} (encrypted)") } else { backend.to_owned() };
     // No anonymous mode: every S3 request must be SigV4-signed with the root key or an app key.
     let auth = Arc::new(auth::KeyAuth::new(var("MYS3_ACCESS_KEY")?, var("MYS3_SECRET_KEY")?, Arc::clone(&meta))?);
     let free_delay = Duration::from_secs(parsed("MYS3_FREE_DELAY_SECS", "300")?);

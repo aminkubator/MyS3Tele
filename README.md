@@ -24,8 +24,12 @@ cargo build --release
 #    Saat diminta, masukkan bot token dari @BotFather (disarankan) atau nomor HP.
 TG_API_ID=12345 TG_API_HASH=xxxx ./target/release/mys3tele login
 
-# 2) Jalankan gateway
-TG_API_ID=12345 \
+# 2) Buat master key enkripsi SEKALI dan simpan di password manager.
+#    Kehilangan key = semua data di Telegram tidak bisa dibaca lagi.
+openssl rand -base64 32
+
+# 3) Jalankan gateway
+TG_API_ID=12345 MYS3_ENCRYPTION_KEY='hasil-openssl-di-atas' \
 MYS3_TG_CHANNEL=-1001234567890 \
 MYS3_ACCESS_KEY=myaccesskey MYS3_SECRET_KEY='rahasia-panjang-acak' \
 ./target/release/mys3tele serve
@@ -46,9 +50,21 @@ Untuk development tanpa Telegram: `MYS3_BACKEND=local MYS3_LOCAL_DIR=./data ... 
 | `MYS3_TG_CHANNEL` | | ID channel format Bot API (`-100…`). Bot harus admin channel dengan izin *Post* dan *Delete messages*; akun user cukup anggota. |
 | `MYS3_TG_SEGMENT_BYTES` | 2 097 152 000 | Ukuran maksimum per pesan (batas akun non-Premium) |
 | `MYS3_TG_CONCURRENCY` | `2` | Jumlah transfer Telegram paralel, masing-masing untuk upload dan download (untuk menghindari FloodWait) |
+| `MYS3_ENCRYPTION_KEY` | | Master key enkripsi at-rest (32 byte, base64). **Wajib untuk backend telegram.** Opsional untuk `local`. |
+| `MYS3_ENCRYPTION` | `on` | `off` = izinkan backend telegram tanpa enkripsi (tidak disarankan) |
 | `MYS3_FREE_DELAY_SECS` | `300` | Jeda sebelum blob yang tidak dipakai dihapus, supaya download yang sedang berjalan dan copy yang bersamaan tetap aman |
 
 Multipart upload yang tidak selesai lebih dari 7 hari dibatalkan otomatis (dicek setiap jam).
+
+## Enkripsi at-rest
+
+Blob dienkripsi di dalam gateway sebelum dikirim ke backend, jadi Telegram (atau siapa pun yang membaca channel) hanya melihat data acak.
+
+- ChaCha20-Poly1305 per potongan 64 KiB, dengan key unik per blob (diturunkan dari master key + salt acak). Potongan yang diubah, ditukar, atau dipotong ditolak saat dibaca. Range read hanya mengambil potongan yang dibutuhkan; overhead 16 byte per 64 KiB.
+- ETag/MD5 tetap dihitung dari data asli, jadi klien S3 tidak melihat perbedaan.
+- DB menyimpan sidik jari master key. Gateway **menolak start** jika key berbeda dari yang dipakai sebelumnya, atau jika DB sudah berisi data terenkripsi tetapi key tidak diset, sehingga data baru tidak tercampur key yang salah.
+- Data yang ter-upload sebelum enkripsi diaktifkan tetap bisa dibaca (polos); data baru terenkripsi.
+- Master key **tidak bisa diganti** saat ini (belum ada re-encrypt). Simpan key dan backup `mys3tele.db` di tempat terpisah: keduanya dibutuhkan untuk membaca data.
 
 ## Web console
 
