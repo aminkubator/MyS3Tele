@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MyS3Tele Console</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<section id="login" hidden>
+  <form id="login-form" class="card">
+    <h1>MyS3Tele</h1>
+    <label>Access key <input name="access_key" autocomplete="username" required></label>
+    <label>Secret key <input name="secret_key" type="password" autocomplete="current-password" required></label>
+    <button type="submit">Log in</button>
+    <p class="error" id="login-error" role="alert"></p>
+  </form>
+</section>
+
+<div id="app" hidden>
+  <nav>
+    <div class="brand">MyS3Tele</div>
+    <button data-view="browser">Browser</button>
+    <button data-view="keys">Access Keys</button>
+    <button data-view="status">Status</button>
+    <button id="logout" class="logout">Log out</button>
+  </nav>
+  <main>
+    <p class="error" id="error" role="alert"></p>
+
+    <section id="view-browser" hidden>
+      <h2 id="crumbs"></h2>
+      <div id="bucket-tools" class="tools">
+        <form id="bucket-form"><input name="name" placeholder="new-bucket-name" required pattern="[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]"><button>Create bucket</button></form>
+      </div>
+      <div id="object-tools" class="tools" hidden>
+        <label class="button">Upload files <input id="upload" type="file" multiple class="visually-hidden"></label>
+        <form id="folder-form"><input name="name" placeholder="folder name" required><button>Open folder</button></form>
+        <span id="progress"></span>
+      </div>
+      <table><thead id="list-head"></thead><tbody id="list"></tbody></table>
+      <button id="more" hidden>Load more</button>
+    </section>
+
+    <section id="view-keys" hidden>
+      <h2>Access Keys</h2>
+      <p>Give each app its own key, so one leaked key can be revoked without touching the others. The root key from the environment always works and is not listed.</p>
+      <form id="key-form" class="tools"><input name="name" placeholder="app name, e.g. laravel-prod" maxlength="64" required><button>Create key</button></form>
+      <div id="new-key" class="card" hidden>
+        <strong>Copy the secret now: it is shown only once.</strong>
+        <dl><dt>Access key</dt><dd id="new-access"></dd><dt>Secret key</dt><dd id="new-secret"></dd></dl>
+      </div>
+      <table><thead><tr><th>Name</th><th>Access key</th><th>Created</th><th></th></tr></thead><tbody id="keys"></tbody></table>
+    </section>
+
+    <section id="view-status" hidden>
+      <h2>Status</h2>
+      <dl id="status" class="status"></dl>
+    </section>
+  </main>
+</div>
+</body>
+</html>

@@ -35,8 +35,9 @@ Untuk development tanpa Telegram: `MYS3_BACKEND=local MYS3_LOCAL_DIR=./data ... 
 
 | Variabel | Default | Keterangan |
 | --- | --- | --- |
-| `MYS3_ACCESS_KEY`, `MYS3_SECRET_KEY` | (wajib) | Kredensial SigV4. Tidak ada mode anonim. |
-| `MYS3_ADDR` | `127.0.0.1:9000` | Alamat listen. Untuk akses remote, pasang di belakang reverse proxy TLS. |
+| `MYS3_ACCESS_KEY`, `MYS3_SECRET_KEY` | (wajib) | Root key: login console dan akses S3 penuh. Secret minimal 16 karakter. Tidak ada mode anonim. |
+| `MYS3_ADDR` | `127.0.0.1:9000` | Alamat listen S3. Untuk akses remote, pasang di belakang reverse proxy TLS. |
+| `MYS3_CONSOLE_ADDR` | `127.0.0.1:9001` | Alamat web console. Jangan diekspos ke internet; akses lewat SSH tunnel atau reverse proxy TLS. |
 | `MYS3_DB` | `mys3tele.db` | Metadata DB. **Backup rutin**: tanpa file ini data di Telegram tidak bisa dibaca. |
 | `MYS3_BACKEND` | `telegram` | `telegram` atau `local` |
 | `MYS3_LOCAL_DIR` | `data` | Direktori blob untuk backend `local` |
@@ -48,6 +49,19 @@ Untuk development tanpa Telegram: `MYS3_BACKEND=local MYS3_LOCAL_DIR=./data ... 
 | `MYS3_FREE_DELAY_SECS` | `300` | Jeda sebelum blob yang tidak dipakai dihapus, supaya download yang sedang berjalan dan copy yang bersamaan tetap aman |
 
 Multipart upload yang tidak selesai lebih dari 7 hari dibatalkan otomatis (dicek setiap jam).
+
+## Web console
+
+Buka `http://127.0.0.1:9001` dan login dengan root key. Menu:
+
+- **Browser**: buat/hapus bucket, jelajahi folder, upload (satu PUT per file, maksimal 5 GiB), download, hapus objek.
+- **Access Keys**: buat satu key per aplikasi dan cabut kapan saja. Secret ditampilkan sekali saat dibuat.
+  Secret tidak disimpan: nilainya `HMAC-SHA256(MYS3_SECRET_KEY, access key)`, jadi DB yang bocor tidak membocorkan secret.
+  Akibatnya, **mengganti `MYS3_SECRET_KEY` mengganti semua secret app key**.
+- **Status**: backend, jumlah bucket/objek, total ukuran, multipart yang belum selesai, ukuran DB.
+
+Keamanan: session cookie `HttpOnly; SameSite=Strict` (12 jam, hilang saat restart), header anti-CSRF wajib untuk semua perubahan,
+CSP ketat, dan objek yang di-download lewat console dikirim dengan `Content-Security-Policy: sandbox` + `attachment` sehingga file HTML yang tersimpan tidak bisa menjalankan script di console.
 
 ## Konfigurasi klien (wajib path-style)
 

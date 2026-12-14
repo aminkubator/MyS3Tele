@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS parts (
     PRIMARY KEY (upload_id, number)
 );
 CREATE INDEX IF NOT EXISTS parts_blob ON parts(blob);
+CREATE TABLE IF NOT EXISTS access_keys (access_key TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL);
 ";
 
 /// One stored blob and its length; an object is the concatenation of its pieces.
@@ -83,6 +84,22 @@ pub struct Part {
     pub number: i32,
     pub piece: Piece,
     pub etag: String,
+}
+
+pub struct AccessKey {
+    pub access_key: String,
+    pub name: String,
+    pub created: i64,
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub buckets: i64,
+    pub objects: i64,
+    /// Bytes actually held by the backend: shared (copied) blobs count once.
+    pub bytes: i64,
+    pub uploads: i64,
+    pub access_keys: i64,
 }
 
 pub struct Meta {
@@ -375,6 +392,41 @@ impl Meta {
         .await
     }
 
+    /// Records an app key. Its secret is derived (see `auth`), so none is stored.
+    pub async fn create_key(&self, access_key: &str, name: &str) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute("INSERT INTO access_keys VALUES (?1, ?2, ?3)", params![access_key, name, now()]).await?;
+        Ok(())
+    }
+
+    pub async fn keys(&self) -> Result<Vec<AccessKey>> {
+        let conn = self.conn.lock().await;
+        rows(&conn, "SELECT access_key, name, created FROM access_keys ORDER BY created, access_key", (), |r| {
+            Ok(AccessKey { access_key: r.get(0)?, name: r.get(1)?, created: r.get(2)? })
+        })
+        .await
+    }
+
+    pub async fn key_exists(&self, access_key: &str) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        exists(&conn, "SELECT EXISTS(SELECT 1 FROM access_keys WHERE access_key = ?1)", params![access_key]).await
+    }
+
+    /// `Ok(false)` when no such key exists.
+    pub async fn delete_key(&self, access_key: &str) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        Ok(conn.execute("DELETE FROM access_keys WHERE access_key = ?1", params![access_key]).await? == 1)
+    }
+
+    pub async fn stats(&self) -> Result<Stats> {
+        let conn = self.conn.lock().await;
+        let sql = "SELECT (SELECT COUNT(*) FROM buckets), (SELECT COUNT(*) FROM objects), \
+                   (SELECT COALESCE(SUM(size), 0) FROM (SELECT blob, size FROM pieces UNION SELECT blob, size FROM parts)), \
+                   (SELECT COUNT(*) FROM uploads), (SELECT COUNT(*) FROM access_keys)";
+        let row = conn.query(sql, ()).await?.next().await?.expect("aggregate returns one row");
+        Ok(Stats { buckets: row.get(0)?, objects: row.get(1)?, bytes: row.get(2)?, uploads: row.get(3)?, access_keys: row.get(4)? })
+    }
+
     /// Drops a multipart upload. Returns blobs nothing references any more.
     pub async fn abort_upload(&self, upload_id: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().await;
@@ -405,6 +457,22 @@ mod tests {
 
     fn keys(l: &Listing) -> Vec<&str> {
         l.objects.iter().map(|o| o.key.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn access_keys_and_stats() {
+        let meta = db_with(&["a", "b"]).await;
+        meta.create_key("AK1", "laravel").await.unwrap();
+        assert!(meta.create_key("AK1", "dup").await.is_err());
+        assert!(meta.key_exists("AK1").await.unwrap());
+        assert_eq!(meta.keys().await.unwrap()[0].name, "laravel");
+        // A copy shares its blob, so it adds an object but no stored bytes.
+        meta.put_object("b", "copy", "e", None, &piece("blob0"), None).await.unwrap();
+        let stats = meta.stats().await.unwrap();
+        assert_eq!((stats.buckets, stats.objects, stats.bytes, stats.access_keys), (1, 3, 2, 1));
+        assert!(meta.delete_key("AK1").await.unwrap());
+        assert!(!meta.delete_key("AK1").await.unwrap());
+        assert!(!meta.key_exists("AK1").await.unwrap());
     }
 
     #[test]

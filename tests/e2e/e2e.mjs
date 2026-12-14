@@ -11,7 +11,7 @@ import { Upload } from "@aws-sdk/lib-storage";
 
 const s3 = new S3Client({
   endpoint: process.env.S3_ENDPOINT, region: "us-east-1", forcePathStyle: true,
-  credentials: { accessKeyId: "testkey", secretAccessKey: "testsecret123" },
+  credentials: { accessKeyId: "testkey", secretAccessKey: "testsecret123456" },
 });
 const B = "app-bucket";
 const text = async (r) => Buffer.from(await r.Body.transformToByteArray());

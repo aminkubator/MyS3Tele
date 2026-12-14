@@ -1,6 +1,8 @@
 //! MyS3Tele: an S3-compatible gateway whose bytes live in a pluggable backend
 //! (Telegram by default) and whose names live in a local SQLite metadata DB.
 
+mod auth;
+mod console;
 mod meta;
 mod s3;
 mod store;
@@ -11,9 +13,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as ConnBuilder;
-use s3s::auth::SimpleAuth;
+use s3s::Body;
 use s3s::service::S3ServiceBuilder;
 use tokio::net::TcpListener;
 use tracing::{error, info};
@@ -48,24 +53,27 @@ async fn main() -> Result<(), BoxError> {
 }
 
 async fn serve(session: PathBuf) -> Result<(), BoxError> {
-    // No anonymous mode: every request must be SigV4-signed with these keys.
-    let auth = SimpleAuth::from_single(var("MYS3_ACCESS_KEY")?, var("MYS3_SECRET_KEY")?);
-
-    let store: Arc<dyn BlobStore> = match var_or("MYS3_BACKEND", "telegram").as_str() {
-        "telegram" => Arc::new(
-            TelegramStore::new(
-                &session,
-                parsed("TG_API_ID", "")?,
-                parsed("MYS3_TG_CHANNEL", "")?,
-                parsed("MYS3_TG_SEGMENT_BYTES", &MAX_SEGMENT.to_string())?,
-                parsed("MYS3_TG_CONCURRENCY", "2")?,
-            )
-            .await?,
+    let (store, backend): (Arc<dyn BlobStore>, _) = match var_or("MYS3_BACKEND", "telegram").as_str() {
+        "telegram" => (
+            Arc::new(
+                TelegramStore::new(
+                    &session,
+                    parsed("TG_API_ID", "")?,
+                    parsed("MYS3_TG_CHANNEL", "")?,
+                    parsed("MYS3_TG_SEGMENT_BYTES", &MAX_SEGMENT.to_string())?,
+                    parsed("MYS3_TG_CONCURRENCY", "2")?,
+                )
+                .await?,
+            ),
+            "telegram",
         ),
-        "local" => Arc::new(LocalStore::new(var_or("MYS3_LOCAL_DIR", "data")).await?),
+        "local" => (Arc::new(LocalStore::new(var_or("MYS3_LOCAL_DIR", "data")).await?), "local"),
         other => return Err(format!("unknown MYS3_BACKEND {other:?}; use `telegram` or `local`").into()),
     };
-    let meta = Arc::new(meta::Meta::open(&var_or("MYS3_DB", "mys3tele.db")).await?);
+    let db_path = var_or("MYS3_DB", "mys3tele.db");
+    let meta = Arc::new(meta::Meta::open(&db_path).await?);
+    // No anonymous mode: every S3 request must be SigV4-signed with the root key or an app key.
+    let auth = Arc::new(auth::KeyAuth::new(var("MYS3_ACCESS_KEY")?, var("MYS3_SECRET_KEY")?, Arc::clone(&meta))?);
     let free_delay = Duration::from_secs(parsed("MYS3_FREE_DELAY_SECS", "300")?);
     let gateway = s3::Gateway { meta, store, free_delay };
 
@@ -77,23 +85,54 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
         }
     });
 
+    let console = Arc::new(console::Console::new(gateway.clone(), Arc::clone(&auth), backend, db_path));
     let service = {
         let mut b = S3ServiceBuilder::new(gateway);
-        b.set_auth(auth);
+        b.set_auth(SharedAuth(auth));
         b.build()
     };
+    let console_service = service_fn(move |req: Request<Incoming>| {
+        let console = Arc::clone(&console);
+        async move { Ok::<_, std::convert::Infallible>(console.handle(req.map(Body::from)).await) }
+    });
 
-    let listener = TcpListener::bind(var_or("MYS3_ADDR", "127.0.0.1:9000")).await?;
-    info!("S3 gateway listening on http://{}", listener.local_addr()?);
+    let s3_listener = TcpListener::bind(var_or("MYS3_ADDR", "127.0.0.1:9000")).await?;
+    let console_listener = TcpListener::bind(var_or("MYS3_CONSOLE_ADDR", "127.0.0.1:9001")).await?;
+    info!("S3 gateway listening on http://{}", s3_listener.local_addr()?);
+    info!("console listening on http://{}", console_listener.local_addr()?);
+    tokio::select! {
+        () = accept_loop(s3_listener, service) => {}
+        () = accept_loop(console_listener, console_service) => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    info!("shutting down");
+    Ok(())
+}
+
+/// `S3ServiceBuilder::set_auth` takes ownership; the console shares the same `KeyAuth`.
+struct SharedAuth(Arc<auth::KeyAuth>);
+
+#[async_trait::async_trait]
+impl s3s::auth::S3Auth for SharedAuth {
+    async fn get_secret_key(&self, access_key: &str) -> s3s::S3Result<s3s::auth::SecretKey> {
+        self.0.get_secret_key(access_key).await
+    }
+}
+
+async fn accept_loop<S>(listener: TcpListener, service: S)
+where
+    S: hyper::service::Service<Request<Incoming>, Response = Response<Body>> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    S::Error: Into<BoxError>,
+{
     let http = ConnBuilder::new(TokioExecutor::new());
-    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
     loop {
-        let socket = tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((socket, _)) => socket,
-                Err(e) => { error!("accept failed: {e}"); continue; }
-            },
-            _ = ctrl_c.as_mut() => break,
+        let socket = match listener.accept().await {
+            Ok((socket, _)) => socket,
+            Err(e) => {
+                error!("accept failed: {e}");
+                continue;
+            }
         };
         let conn = http.serve_connection(TokioIo::new(socket), service.clone()).into_owned();
         tokio::spawn(async move {
@@ -102,6 +141,4 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
             }
         });
     }
-    info!("shutting down");
-    Ok(())
 }
