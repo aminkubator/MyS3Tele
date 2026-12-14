@@ -22,7 +22,7 @@ use tokio::sync::Semaphore;
 use tokio_util::io::StreamReader;
 use uuid::Uuid;
 
-use super::{BlobStore, ByteStream, plan_reads};
+use super::{BlobStore, ByteStream, POINTER_TAG, plan_reads};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -189,6 +189,26 @@ impl BlobStore for TelegramStore {
             ids.extend(parse_ref(blob)?.into_iter().map(|s| s.0));
         }
         self.delete_messages(&ids).await
+    }
+
+    /// The channel's pinned message, if it is ours (the user may pin other things).
+    async fn pointer(&self) -> io::Result<Option<String>> {
+        let pinned = self.client.get_pinned_message(self.channel).await.map_err(io::Error::other)?;
+        Ok(pinned.map(|m| m.text().to_owned()).filter(|t| t.starts_with(POINTER_TAG)))
+    }
+
+    /// Edits our pinned message in place, so routine backups add no "pinned" service messages.
+    async fn set_pointer(&self, text: &str) -> io::Result<()> {
+        debug_assert!(text.starts_with(POINTER_TAG));
+        let pinned = self.client.get_pinned_message(self.channel).await.map_err(io::Error::other)?;
+        match pinned.filter(|m| m.text().starts_with(POINTER_TAG)) {
+            Some(msg) => self.client.edit_message(self.channel, msg.id(), InputMessage::new().text(text)).await,
+            None => {
+                let msg = self.client.send_message(self.channel, InputMessage::new().text(text)).await.map_err(io::Error::other)?;
+                self.client.pin_message(self.channel, msg.id()).await
+            }
+        }
+        .map_err(io::Error::other)
     }
 }
 

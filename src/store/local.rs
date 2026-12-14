@@ -11,6 +11,9 @@ use uuid::Uuid;
 
 use super::{BlobStore, ByteStream};
 
+/// Not a UUID, so it can never collide with a blob file.
+const POINTER: &str = "pointer";
+
 pub struct LocalStore {
     root: PathBuf,
 }
@@ -62,6 +65,20 @@ impl BlobStore for LocalStore {
             }
         }
         Ok(())
+    }
+
+    async fn pointer(&self) -> io::Result<Option<String>> {
+        match fs::read_to_string(self.root.join(POINTER)).await {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            other => other.map(Some),
+        }
+    }
+
+    async fn set_pointer(&self, text: &str) -> io::Result<()> {
+        // Written aside and renamed, so a crash never leaves a half-written pointer.
+        let tmp = self.root.join(format!("{POINTER}.part"));
+        fs::write(&tmp, text).await?;
+        fs::rename(&tmp, self.root.join(POINTER)).await
     }
 }
 

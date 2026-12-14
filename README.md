@@ -47,11 +47,12 @@ Untuk development tanpa Telegram: `MYS3_BACKEND=local MYS3_LOCAL_DIR=./data ... 
 | `MYS3_LOCAL_DIR` | `data` | Direktori blob untuk backend `local` |
 | `TG_API_ID` / `TG_API_HASH` | | `TG_API_HASH` hanya dibutuhkan saat `login` |
 | `MYS3_TG_SESSION` | `telegram.session` | **Rahasia**: akses penuh ke akun Telegram (file dibuat 0600) |
-| `MYS3_TG_CHANNEL` | | ID channel format Bot API (`-100…`). Bot harus admin channel dengan izin *Post* dan *Delete messages*; akun user cukup anggota. |
+| `MYS3_TG_CHANNEL` | | ID channel format Bot API (`-100…`). Bot harus admin channel dengan izin *Post*, *Edit* (untuk pin pesan backup) dan *Delete messages*; akun user cukup anggota. |
 | `MYS3_TG_SEGMENT_BYTES` | 2 097 152 000 | Ukuran maksimum per pesan (batas akun non-Premium) |
 | `MYS3_TG_CONCURRENCY` | `2` | Jumlah transfer Telegram paralel, masing-masing untuk upload dan download (untuk menghindari FloodWait) |
 | `MYS3_ENCRYPTION_KEY` | | Master key enkripsi at-rest (32 byte, base64). **Wajib untuk backend telegram.** Opsional untuk `local`. |
 | `MYS3_ENCRYPTION` | `on` | `off` = izinkan backend telegram tanpa enkripsi (tidak disarankan) |
+| `MYS3_BACKUP_INTERVAL_SECS` | `3600` | Interval backup metadata DB ke backend; `0` = mati |
 | `MYS3_FREE_DELAY_SECS` | `300` | Jeda sebelum blob yang tidak dipakai dihapus, supaya download yang sedang berjalan dan copy yang bersamaan tetap aman |
 
 Multipart upload yang tidak selesai lebih dari 7 hari dibatalkan otomatis (dicek setiap jam).
@@ -65,6 +66,27 @@ Blob dienkripsi di dalam gateway sebelum dikirim ke backend, jadi Telegram (atau
 - DB menyimpan sidik jari master key. Gateway **menolak start** jika key berbeda dari yang dipakai sebelumnya, atau jika DB sudah berisi data terenkripsi tetapi key tidak diset, sehingga data baru tidak tercampur key yang salah.
 - Data yang ter-upload sebelum enkripsi diaktifkan tetap bisa dibaca (polos); data baru terenkripsi.
 - Master key **tidak bisa diganti** saat ini (belum ada re-encrypt). Simpan key dan backup `mys3tele.db` di tempat terpisah: keduanya dibutuhkan untuk membaca data.
+
+## Backup metadata DB
+
+Tanpa `mys3tele.db`, data di backend tidak bisa dibaca. Karena itu gateway mem-backup DB ke backend itu sendiri:
+
+- Setiap `MYS3_BACKUP_INTERVAL_SECS` (default 1 jam), snapshot DB yang konsisten disimpan sebagai blob biasa, jadi **ikut terenkripsi** jika enkripsi aktif. Jika DB tidak berubah, tidak ada upload.
+- 7 backup terbaru disimpan; yang lebih lama dihapus.
+- Daftar backup ada di satu pesan yang di-pin di channel (backend `local`: file `pointer`), jadi bisa ditemukan tanpa DB. Pesan itu diedit, bukan dikirim ulang, sehingga channel tidak penuh notifikasi pin.
+  **Jangan pin pesan lain di channel penyimpanan**: `restore` hanya membaca pesan yang di-pin terakhir.
+- Backup baru hanya dibuat jika DB berbeda dari backup terbaru (dicek lewat hash di daftar), jadi restart berulang tidak menggeser riwayat.
+
+Memulihkan di mesin baru (setting backend, channel, dan `MYS3_ENCRYPTION_KEY` sama seperti sebelumnya):
+
+```bash
+mys3tele login                # jika telegram.session juga hilang
+mys3tele restore              # backup terbaru -> MYS3_DB
+mys3tele restore 1            # atau backup sebelumnya (0 = terbaru)
+mys3tele serve
+```
+
+`restore` menolak menimpa DB yang ada (termasuk file `-wal`/`-shm` sisa). Perubahan setelah backup terakhir (maksimal satu interval) tidak ikut terpulihkan.
 
 ## Web console
 

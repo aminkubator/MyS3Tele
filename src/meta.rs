@@ -451,6 +451,13 @@ impl Meta {
         Ok(conn.execute("DELETE FROM access_keys WHERE access_key = ?1", params![access_key]).await? == 1)
     }
 
+    /// Writes a consistent copy of the whole DB to `path` (which must not exist).
+    pub async fn snapshot(&self, path: &str) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute("VACUUM INTO ?1", params![path]).await?;
+        Ok(())
+    }
+
     pub async fn setting(&self, name: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().await;
         Ok(rows(&conn, "SELECT value FROM settings WHERE name = ?1", params![name], |r| r.get(0)).await?.pop())

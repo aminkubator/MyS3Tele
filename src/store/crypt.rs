@@ -195,6 +195,15 @@ impl BlobStore for EncryptedStore {
             .collect::<io::Result<Vec<_>>>()?;
         self.inner.delete(&inner).await
     }
+
+    /// The pointer only names blobs (salts and sizes are not secret), so it stays plaintext.
+    async fn pointer(&self) -> io::Result<Option<String>> {
+        self.inner.pointer().await
+    }
+
+    async fn set_pointer(&self, text: &str) -> io::Result<()> {
+        self.inner.set_pointer(text).await
+    }
 }
 
 #[cfg(test)]

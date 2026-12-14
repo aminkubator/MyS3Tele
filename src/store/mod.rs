@@ -13,6 +13,9 @@ use futures::stream::BoxStream;
 
 pub type ByteStream = BoxStream<'static, io::Result<Bytes>>;
 
+/// First line of every pointer this program writes, so a backend can tell it from other text.
+pub const POINTER_TAG: &str = "mys3tele-db-backup v1";
+
 #[async_trait::async_trait]
 pub trait BlobStore: Send + Sync {
     /// Stores exactly `size` bytes from `data` and returns an opaque reference to them.
@@ -21,6 +24,10 @@ pub trait BlobStore: Send + Sync {
     async fn get(&self, blob: &str, offset: u64, len: u64) -> io::Result<ByteStream>;
     /// Removes the blobs. Removing a blob that is already gone is not an error.
     async fn delete(&self, blobs: &[String]) -> io::Result<()>;
+    /// A short text kept beside the blobs and found without the metadata DB (it lists the DB
+    /// backups). `None` until first set.
+    async fn pointer(&self) -> io::Result<Option<String>>;
+    async fn set_pointer(&self, text: &str) -> io::Result<()>;
 }
 
 /// Maps the byte range `want` of a concatenation of pieces with the given sizes

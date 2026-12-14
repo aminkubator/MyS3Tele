@@ -2,6 +2,7 @@
 //! (Telegram by default) and whose names live in a local SQLite metadata DB.
 
 mod auth;
+mod backup;
 mod console;
 mod meta;
 mod s3;
@@ -9,7 +10,7 @@ mod store;
 
 use std::env;
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,17 +48,36 @@ async fn main() -> Result<(), BoxError> {
     let session = PathBuf::from(var_or("MYS3_TG_SESSION", "telegram.session"));
     match env::args().nth(1).as_deref() {
         Some("login") => telegram::login(&session, parsed("TG_API_ID", "")?, &var("TG_API_HASH")?).await,
+        Some("restore") => restore(session).await,
         None | Some("serve") => serve(session).await,
-        Some(other) => Err(format!("unknown command {other:?}; use `serve` or `login`").into()),
+        Some(other) => Err(format!("unknown command {other:?}; use `serve`, `login` or `restore [n]`").into()),
     }
 }
 
-async fn serve(session: PathBuf) -> Result<(), BoxError> {
-    let (store, backend): (Arc<dyn BlobStore>, _) = match var_or("MYS3_BACKEND", "telegram").as_str() {
+/// `restore [n]`: rebuilds MYS3_DB from the n-th newest backup in the store (default 0).
+async fn restore(session: PathBuf) -> Result<(), BoxError> {
+    let index = env::args().nth(2).map_or(Ok(0), |n| n.parse()).map_err(|_| "backup number must be 0, 1, 2, ...")?;
+    let (store, _) = backend(&session).await?;
+    let key = env::var("MYS3_ENCRYPTION_KEY").ok();
+    let store: Arc<dyn BlobStore> = match &key {
+        Some(key) => Arc::new(store::crypt::EncryptedStore::new(store, key)?),
+        None => store,
+    };
+    let db_path = var_or("MYS3_DB", "mys3tele.db");
+    backup::restore(&*store, &db_path, index).await.map_err(|e| match key {
+        None => format!("{e} (encrypted backups also need MYS3_ENCRYPTION_KEY)"),
+        Some(_) => e,
+    })?;
+    println!("Restored backup {index} to {db_path}. Start `serve` with the same MYS3_ENCRYPTION_KEY.");
+    Ok(())
+}
+
+async fn backend(session: &Path) -> Result<(Arc<dyn BlobStore>, &'static str), BoxError> {
+    Ok(match var_or("MYS3_BACKEND", "telegram").as_str() {
         "telegram" => (
             Arc::new(
                 TelegramStore::new(
-                    &session,
+                    session,
                     parsed("TG_API_ID", "")?,
                     parsed("MYS3_TG_CHANNEL", "")?,
                     parsed("MYS3_TG_SEGMENT_BYTES", &MAX_SEGMENT.to_string())?,
@@ -69,7 +89,11 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
         ),
         "local" => (Arc::new(LocalStore::new(var_or("MYS3_LOCAL_DIR", "data")).await?), "local"),
         other => return Err(format!("unknown MYS3_BACKEND {other:?}; use `telegram` or `local`").into()),
-    };
+    })
+}
+
+async fn serve(session: PathBuf) -> Result<(), BoxError> {
+    let (store, backend) = backend(&session).await?;
     let db_path = var_or("MYS3_DB", "mys3tele.db");
     let meta = Arc::new(meta::Meta::open(&db_path).await?);
     let key = env::var("MYS3_ENCRYPTION_KEY").ok();
@@ -79,6 +103,20 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
     // No anonymous mode: every S3 request must be SigV4-signed with the root key or an app key.
     let auth = Arc::new(auth::KeyAuth::new(var("MYS3_ACCESS_KEY")?, var("MYS3_SECRET_KEY")?, Arc::clone(&meta))?);
     let free_delay = Duration::from_secs(parsed("MYS3_FREE_DELAY_SECS", "300")?);
+    let backup_every = Duration::from_secs(parsed("MYS3_BACKUP_INTERVAL_SECS", "3600")?);
+    if !backup_every.is_zero() {
+        let (meta, store, scratch) = (Arc::clone(&meta), Arc::clone(&store), format!("{db_path}.backup"));
+        tokio::spawn(async move {
+            loop {
+                match backup::run(&meta, &*store, &scratch).await {
+                    Ok(true) => info!("metadata DB backed up"),
+                    Ok(false) => {}
+                    Err(e) => error!("metadata DB backup failed: {e}"),
+                }
+                tokio::time::sleep(backup_every).await;
+            }
+        });
+    }
     let gateway = s3::Gateway { meta, store, free_delay };
 
     let janitor = gateway.clone();
