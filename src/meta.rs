@@ -1,0 +1,502 @@
+//! Metadata DB: the single source of truth for buckets, keys, ETags and which
+//! blobs make up each object. Lose this file and the stored blobs are unreadable.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use libsql::{Connection, params};
+use tokio::sync::Mutex;
+
+pub type Result<T> = std::result::Result<T, libsql::Error>;
+
+const SCHEMA: &str = "
+PRAGMA foreign_keys = ON;
+PRAGMA journal_mode = WAL;
+CREATE TABLE IF NOT EXISTS buckets (name TEXT PRIMARY KEY, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS objects (
+    id INTEGER PRIMARY KEY,
+    bucket TEXT NOT NULL REFERENCES buckets(name),
+    key TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    etag TEXT NOT NULL,
+    content_type TEXT,
+    modified INTEGER NOT NULL,
+    UNIQUE (bucket, key)
+);
+CREATE TABLE IF NOT EXISTS pieces (
+    object_id INTEGER NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
+    idx INTEGER NOT NULL,
+    blob TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    PRIMARY KEY (object_id, idx)
+);
+CREATE INDEX IF NOT EXISTS pieces_blob ON pieces(blob);
+CREATE TABLE IF NOT EXISTS uploads (
+    id TEXT PRIMARY KEY,
+    bucket TEXT NOT NULL REFERENCES buckets(name),
+    key TEXT NOT NULL,
+    content_type TEXT,
+    created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS parts (
+    upload_id TEXT NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL,
+    blob TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    etag TEXT NOT NULL,
+    PRIMARY KEY (upload_id, number)
+);
+CREATE INDEX IF NOT EXISTS parts_blob ON parts(blob);
+";
+
+/// One stored blob and its length; an object is the concatenation of its pieces.
+#[derive(Clone)]
+pub struct Piece {
+    pub blob: String,
+    pub size: u64,
+}
+
+pub struct ObjectMeta {
+    pub size: u64,
+    pub etag: String,
+    pub content_type: Option<String>,
+    pub modified: i64,
+    pub pieces: Vec<Piece>,
+}
+
+pub struct Listed {
+    pub key: String,
+    pub size: u64,
+    pub etag: String,
+    pub modified: i64,
+}
+
+#[derive(Default)]
+pub struct Listing {
+    pub objects: Vec<Listed>,
+    pub prefixes: Vec<String>,
+    /// Set when the listing was cut at `max`: the last key or prefix returned,
+    /// to be passed back as `after` (V2 token, V1 marker).
+    pub next: Option<String>,
+}
+
+pub struct Part {
+    pub number: i32,
+    pub piece: Piece,
+    pub etag: String,
+}
+
+pub struct Meta {
+    // shortcut: one connection serialises all DB access; fine for SQLite, revisit with Postgres or heavy write load.
+    conn: Mutex<Connection>,
+}
+
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+fn size_of(v: u64) -> Result<i64> {
+    i64::try_from(v).map_err(|_| libsql::Error::ToSqlConversionFailure("size too large".into()))
+}
+
+/// The smallest string greater than every string that starts with `s`, if any.
+fn next_after(s: &str) -> Option<String> {
+    let mut out = s.to_owned();
+    while let Some(c) = out.pop() {
+        // Skips the surrogate gap; a trailing char::MAX carries over to the previous char.
+        if let Some(next) = (c as u32 + 1..=char::MAX as u32).find_map(char::from_u32) {
+            out.push(next);
+            return Some(out);
+        }
+    }
+    None
+}
+
+async fn rows<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl libsql::params::IntoParams,
+    f: impl Fn(&libsql::Row) -> Result<T>,
+) -> Result<Vec<T>> {
+    let mut rows = conn.query(sql, params).await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        out.push(f(&row)?);
+    }
+    Ok(out)
+}
+
+async fn exists(conn: &Connection, sql: &str, params: impl libsql::params::IntoParams) -> Result<bool> {
+    conn.query(sql, params).await?.next().await?.expect("EXISTS returns one row").get(0)
+}
+
+/// Of the given blobs, those no object or pending part still points at.
+async fn unreferenced(conn: &Connection, mut blobs: Vec<String>) -> Result<Vec<String>> {
+    blobs.sort();
+    blobs.dedup();
+    let mut free = Vec::new();
+    for blob in blobs {
+        let sql = "SELECT EXISTS(SELECT 1 FROM pieces WHERE blob = ?1) OR EXISTS(SELECT 1 FROM parts WHERE blob = ?1)";
+        if !exists(conn, sql, params![blob.as_str()]).await? {
+            free.push(blob);
+        }
+    }
+    Ok(free)
+}
+
+/// Deletes an object row and returns the blobs it pointed at.
+async fn remove_object(conn: &Connection, bucket: &str, key: &str) -> Result<Vec<String>> {
+    let sql = "SELECT p.blob FROM pieces p JOIN objects o ON o.id = p.object_id WHERE o.bucket = ?1 AND o.key = ?2";
+    let blobs = rows(conn, sql, params![bucket, key], |r| r.get(0)).await?;
+    conn.execute("DELETE FROM objects WHERE bucket = ?1 AND key = ?2", params![bucket, key]).await?;
+    Ok(blobs)
+}
+
+/// Deletes a multipart upload and its parts and returns the parts' blobs.
+async fn remove_upload(conn: &Connection, id: &str) -> Result<Vec<String>> {
+    let blobs = rows(conn, "SELECT blob FROM parts WHERE upload_id = ?1", params![id], |r| r.get(0)).await?;
+    conn.execute("DELETE FROM uploads WHERE id = ?1", params![id]).await?;
+    Ok(blobs)
+}
+
+impl Meta {
+    pub async fn open(path: &str) -> Result<Self> {
+        let conn = libsql::Builder::new_local(path).build().await?.connect()?;
+        conn.execute_batch(SCHEMA).await?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    pub async fn create_bucket(&self, name: &str) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        let n = conn.execute("INSERT OR IGNORE INTO buckets VALUES (?1, ?2)", params![name, now()]).await?;
+        Ok(n == 1)
+    }
+
+    pub async fn bucket_exists(&self, name: &str) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        exists(&conn, "SELECT EXISTS(SELECT 1 FROM buckets WHERE name = ?1)", params![name]).await
+    }
+
+    /// `Ok(false)` when the bucket still holds objects or pending uploads.
+    pub async fn delete_bucket(&self, name: &str) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        let sql = "SELECT EXISTS(SELECT 1 FROM objects WHERE bucket = ?1) OR EXISTS(SELECT 1 FROM uploads WHERE bucket = ?1)";
+        let busy = exists(&conn, sql, params![name]).await?;
+        if !busy {
+            conn.execute("DELETE FROM buckets WHERE name = ?1", params![name]).await?;
+        }
+        Ok(!busy)
+    }
+
+    pub async fn list_buckets(&self) -> Result<Vec<(String, i64)>> {
+        let conn = self.conn.lock().await;
+        rows(&conn, "SELECT name, created FROM buckets ORDER BY name", (), |r| Ok((r.get(0)?, r.get(1)?))).await
+    }
+
+    pub async fn object(&self, bucket: &str, key: &str) -> Result<Option<ObjectMeta>> {
+        let conn = self.conn.lock().await;
+        let sql = "SELECT id, size, etag, content_type, modified FROM objects WHERE bucket = ?1 AND key = ?2";
+        let Some(row) = conn.query(sql, params![bucket, key]).await?.next().await? else { return Ok(None) };
+        let id: i64 = row.get(0)?;
+        let sql = "SELECT blob, size FROM pieces WHERE object_id = ?1 ORDER BY idx";
+        let pieces = rows(&conn, sql, params![id], |p| Ok(Piece { blob: p.get(0)?, size: p.get(1)? })).await?;
+        Ok(Some(ObjectMeta {
+            size: row.get(1)?,
+            etag: row.get(2)?,
+            content_type: row.get(3)?,
+            modified: row.get(4)?,
+            pieces,
+        }))
+    }
+
+    /// Makes `key` point at `pieces`, replacing any previous version. When
+    /// `upload_id` is given, that multipart upload is consumed in the same
+    /// transaction. Returns blobs nothing references any more.
+    pub async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        etag: &str,
+        content_type: Option<&str>,
+        pieces: &[Piece],
+        upload_id: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let conn = self.conn.lock().await;
+        let tx = conn.transaction().await?;
+        let mut maybe_free = remove_object(&tx, bucket, key).await?;
+        let size = size_of(pieces.iter().map(|p| p.size).sum())?;
+        tx.execute(
+            "INSERT INTO objects (bucket, key, size, etag, content_type, modified) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![bucket, key, size, etag, content_type, now()],
+        )
+        .await?;
+        let id = tx.last_insert_rowid();
+        for (idx, p) in pieces.iter().enumerate() {
+            tx.execute("INSERT INTO pieces VALUES (?1, ?2, ?3, ?4)", params![id, idx as i64, p.blob.as_str(), size_of(p.size)?])
+                .await?;
+        }
+        if let Some(upload_id) = upload_id {
+            maybe_free.extend(remove_upload(&tx, upload_id).await?);
+        }
+        let free = unreferenced(&tx, maybe_free).await?;
+        tx.commit().await?;
+        Ok(free)
+    }
+
+    /// Deletes the keys (missing ones are fine) in one transaction.
+    /// Returns blobs nothing references any more.
+    pub async fn delete_objects(&self, bucket: &str, keys: &[&str]) -> Result<Vec<String>> {
+        let conn = self.conn.lock().await;
+        let tx = conn.transaction().await?;
+        let mut maybe_free = Vec::new();
+        for key in keys {
+            maybe_free.extend(remove_object(&tx, bucket, key).await?);
+        }
+        let free = unreferenced(&tx, maybe_free).await?;
+        tx.commit().await?;
+        Ok(free)
+    }
+
+    /// One page of keys under `prefix`, in key order, resuming after `after`
+    /// (a key or a common prefix from an earlier page, or any S3 marker).
+    /// With a delimiter, keys sharing a prefix up to the delimiter are rolled up.
+    pub async fn list(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        delimiter: Option<&str>,
+        after: Option<&str>,
+        max: usize,
+    ) -> Result<Listing> {
+        let delimiter = delimiter.filter(|d| !d.is_empty());
+        let rolled_up = |key: &str| -> Option<String> {
+            let d = delimiter?;
+            let at = key.strip_prefix(prefix)?.find(d)?;
+            Some(key[..prefix.len() + at + d.len()].to_owned())
+        };
+        // Resume point: `(cursor, inclusive)`. A marker inside a rolled-up prefix
+        // resumes past the whole prefix, as AWS does.
+        let start = match after {
+            Some(a) if a >= prefix => match rolled_up(a) {
+                Some(cp) => next_after(&cp).map(|c| (c, true)),
+                None => Some((a.to_owned(), false)),
+            },
+            _ => Some((prefix.to_owned(), true)),
+        };
+        let mut out = Listing::default();
+        let Some((mut cursor, mut inclusive)) = start else { return Ok(out) };
+        let upper = next_after(prefix).filter(|_| !prefix.is_empty());
+        let mut last = None;
+        let conn = self.conn.lock().await;
+        'page: loop {
+            let op = if inclusive { ">=" } else { ">" };
+            let sql = format!(
+                "SELECT key, size, etag, modified FROM objects WHERE bucket = ?1 AND key {op} ?2 \
+                 AND (?3 IS NULL OR key < ?3) ORDER BY key LIMIT 1000"
+            );
+            let mut rows = conn.query(&sql, params![bucket, cursor.as_str(), upper.as_deref()]).await?;
+            let mut seen = false;
+            while let Some(row) = rows.next().await? {
+                seen = true;
+                if out.objects.len() + out.prefixes.len() >= max {
+                    out.next = last;
+                    return Ok(out);
+                }
+                let key: String = row.get(0)?;
+                if let Some(cp) = rolled_up(&key) {
+                    let Some(past) = next_after(&cp) else {
+                        out.prefixes.push(cp);
+                        return Ok(out);
+                    };
+                    (cursor, inclusive) = (past, true);
+                    last = Some(cp.clone());
+                    out.prefixes.push(cp);
+                    continue 'page; // re-query from past the whole prefix
+                }
+                last = Some(key.clone());
+                out.objects.push(Listed { size: row.get(1)?, etag: row.get(2)?, modified: row.get(3)?, key: key.clone() });
+                (cursor, inclusive) = (key, false);
+            }
+            if !seen {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Of the given blobs, those nothing references now. Called again right before
+    /// deleting, because a copy may have started using a blob after it was freed.
+    pub async fn unreferenced(&self, blobs: Vec<String>) -> Result<Vec<String>> {
+        let conn = self.conn.lock().await;
+        unreferenced(&conn, blobs).await
+    }
+
+    /// IDs of multipart uploads started before `cutoff` (unix seconds).
+    pub async fn stale_uploads(&self, cutoff: i64) -> Result<Vec<String>> {
+        let conn = self.conn.lock().await;
+        rows(&conn, "SELECT id FROM uploads WHERE created < ?1", params![cutoff], |r| r.get(0)).await
+    }
+
+    pub async fn create_upload(&self, bucket: &str, key: &str, content_type: Option<&str>) -> Result<String> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let conn = self.conn.lock().await;
+        conn.execute("INSERT INTO uploads VALUES (?1, ?2, ?3, ?4, ?5)", params![id.as_str(), bucket, key, content_type, now()])
+            .await?;
+        Ok(id)
+    }
+
+    /// The pending upload `id` for exactly this bucket and key: `Some(content_type)`.
+    pub async fn upload(&self, id: &str, bucket: &str, key: &str) -> Result<Option<Option<String>>> {
+        let conn = self.conn.lock().await;
+        let sql = "SELECT content_type FROM uploads WHERE id = ?1 AND bucket = ?2 AND key = ?3";
+        Ok(rows(&conn, sql, params![id, bucket, key], |r| r.get(0)).await?.pop())
+    }
+
+    /// Records a part (replacing a re-sent one). Returns blobs nothing references any more.
+    pub async fn put_part(&self, upload_id: &str, number: i32, piece: &Piece, etag: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().await;
+        let tx = conn.transaction().await?;
+        let sql = "SELECT blob FROM parts WHERE upload_id = ?1 AND number = ?2";
+        let old = rows(&tx, sql, params![upload_id, number], |r| r.get(0)).await?;
+        tx.execute(
+            "INSERT OR REPLACE INTO parts VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![upload_id, number, piece.blob.as_str(), size_of(piece.size)?, etag],
+        )
+        .await?;
+        let free = unreferenced(&tx, old).await?;
+        tx.commit().await?;
+        Ok(free)
+    }
+
+    pub async fn parts(&self, upload_id: &str) -> Result<Vec<Part>> {
+        let conn = self.conn.lock().await;
+        let sql = "SELECT number, blob, size, etag FROM parts WHERE upload_id = ?1 ORDER BY number";
+        rows(&conn, sql, params![upload_id], |r| {
+            Ok(Part { number: r.get(0)?, piece: Piece { blob: r.get(1)?, size: r.get(2)? }, etag: r.get(3)? })
+        })
+        .await
+    }
+
+    /// Drops a multipart upload. Returns blobs nothing references any more.
+    pub async fn abort_upload(&self, upload_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().await;
+        let tx = conn.transaction().await?;
+        let blobs = remove_upload(&tx, upload_id).await?;
+        let free = unreferenced(&tx, blobs).await?;
+        tx.commit().await?;
+        Ok(free)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn piece(blob: &str) -> Vec<Piece> {
+        vec![Piece { blob: blob.into(), size: 1 }]
+    }
+
+    async fn db_with(keys: &[&str]) -> Meta {
+        let meta = Meta::open(":memory:").await.unwrap();
+        assert!(meta.create_bucket("b").await.unwrap());
+        for (i, k) in keys.iter().enumerate() {
+            meta.put_object("b", k, "e", None, &piece(&format!("blob{i}")), None).await.unwrap();
+        }
+        meta
+    }
+
+    fn keys(l: &Listing) -> Vec<&str> {
+        l.objects.iter().map(|o| o.key.as_str()).collect()
+    }
+
+    #[test]
+    fn next_after_bounds_prefixes() {
+        assert_eq!(next_after("dir/").as_deref(), Some("dir0"));
+        assert_eq!(next_after("a\u{D7FF}").as_deref(), Some("a\u{E000}"));
+        assert_eq!(next_after("a\u{10FFFF}").as_deref(), Some("b"));
+        assert_eq!(next_after("\u{10FFFF}"), None);
+        assert_eq!(next_after(""), None);
+    }
+
+    #[tokio::test]
+    async fn list_with_delimiter_and_pagination() {
+        let meta = db_with(&["a.txt", "dir/x", "dir/y", "dir/z/1", "dir0", "e"]).await;
+
+        let all = meta.list("b", "", Some("/"), None, 100).await.unwrap();
+        assert_eq!(keys(&all), ["a.txt", "dir0", "e"]);
+        assert_eq!(all.prefixes, ["dir/"]);
+        assert!(all.next.is_none());
+
+        let inner = meta.list("b", "dir/", Some("/"), None, 100).await.unwrap();
+        assert_eq!(keys(&inner), ["dir/x", "dir/y"]);
+        assert_eq!(inner.prefixes, ["dir/z/"]);
+
+        // Page size 1 must walk the same sequence without repeats.
+        let mut seen = Vec::new();
+        let mut token = None;
+        loop {
+            let page = meta.list("b", "", Some("/"), token.as_deref(), 1).await.unwrap();
+            seen.extend(page.objects.iter().map(|o| o.key.clone()));
+            seen.extend(page.prefixes.clone());
+            match page.next {
+                Some(t) => token = Some(t),
+                None => break,
+            }
+        }
+        assert_eq!(seen, ["a.txt", "dir/", "dir0", "e"]);
+
+        // A marker inside a rolled-up prefix resumes past that prefix (AWS V1 behaviour).
+        let after = meta.list("b", "", Some("/"), Some("dir/y"), 100).await.unwrap();
+        assert_eq!(keys(&after), ["dir0", "e"]);
+        // Prefix-only listing without delimiter stays inside the prefix.
+        let flat = meta.list("b", "dir/", None, None, 100).await.unwrap();
+        assert_eq!(keys(&flat), ["dir/x", "dir/y", "dir/z/1"]);
+    }
+
+    #[tokio::test]
+    async fn blobs_freed_only_when_unreferenced() {
+        let meta = db_with(&[]).await;
+        meta.put_object("b", "k1", "e", None, &piece("shared"), None).await.unwrap();
+        meta.put_object("b", "k2", "e", None, &piece("shared"), None).await.unwrap(); // copy shares blob
+        assert!(meta.delete_objects("b", &["k1"]).await.unwrap().is_empty());
+        assert_eq!(meta.put_object("b", "k2", "e", None, &piece("new"), None).await.unwrap(), ["shared"]);
+        assert!(!meta.delete_bucket("b").await.unwrap());
+        assert_eq!(meta.delete_objects("b", &["k2", "missing"]).await.unwrap(), ["new"]);
+        assert!(meta.delete_bucket("b").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn freed_blob_reused_by_copy_is_kept() {
+        let meta = db_with(&[]).await;
+        meta.put_object("b", "src", "e", None, &piece("x"), None).await.unwrap();
+        let free = meta.delete_objects("b", &["src"]).await.unwrap();
+        assert_eq!(free, ["x"]);
+        // A copy that read the source just before the delete now points at "x".
+        meta.put_object("b", "dst", "e", None, &piece("x"), None).await.unwrap();
+        assert!(meta.unreferenced(free).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_uploads_by_age() {
+        let meta = db_with(&[]).await;
+        let id = meta.create_upload("b", "k", None).await.unwrap();
+        assert_eq!(meta.stale_uploads(now() + 10).await.unwrap(), [id]);
+        assert!(meta.stale_uploads(now() - 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn multipart_complete_frees_unused_parts() {
+        let meta = db_with(&[]).await;
+        let id = meta.create_upload("b", "big", None).await.unwrap();
+        assert_eq!(meta.upload(&id, "b", "big").await.unwrap(), Some(None));
+        assert!(meta.upload(&id, "b", "other").await.unwrap().is_none(), "upload is bound to its key");
+        for (n, blob) in [(1, "p1"), (2, "p2"), (3, "p3")] {
+            meta.put_part(&id, n, &piece(blob)[0], "e").await.unwrap();
+        }
+        assert_eq!(meta.put_part(&id, 2, &piece("p2b")[0], "e").await.unwrap(), ["p2"]);
+        let used: Vec<Piece> = meta.parts(&id).await.unwrap().into_iter().filter(|p| p.number != 3).map(|p| p.piece).collect();
+        let free = meta.put_object("b", "big", "e-2", None, &used, Some(&id)).await.unwrap();
+        assert_eq!(free, ["p3"]);
+        assert!(meta.upload(&id, "b", "big").await.unwrap().is_none());
+        let obj = meta.object("b", "big").await.unwrap().unwrap();
+        assert_eq!((obj.size, obj.pieces.len()), (2, 2));
+    }
+}

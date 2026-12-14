@@ -1,0 +1,11 @@
+/target
+# Secrets and state: the Telegram session is full account access; the DB is the only map to your data.
+*.session
+*.session-*
+*.db
+*.db-*
+/data
+.env
+
+# e2e test dependencies
+node_modules/

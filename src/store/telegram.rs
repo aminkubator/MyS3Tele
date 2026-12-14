@@ -1,0 +1,316 @@
+//! Blobs as documents in one private Telegram channel, via MTProto (bot or user account).
+//!
+//! A blob is one or more channel messages ("segments"), because Telegram caps a
+//! single file at 4000 parts x 512 KiB (~2000 MiB) for normal accounts and 8000
+//! parts (~4000 MiB) for Premium. Blob ref format: `msg_id:len,msg_id:len,...`.
+
+use std::error::Error;
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use futures::{StreamExt, TryStreamExt, stream};
+use grammers_client::media::Media;
+use grammers_client::message::InputMessage;
+use grammers_client::{Client, SenderPool, SignInError};
+use grammers_session::Session;
+use grammers_session::storages::SqliteSession;
+use grammers_session::types::{PeerId, PeerRef};
+use tokio::io::AsyncReadExt;
+use tokio::sync::Semaphore;
+use tokio_util::io::StreamReader;
+use uuid::Uuid;
+
+use super::{BlobStore, ByteStream, plan_reads};
+
+type BoxError = Box<dyn Error + Send + Sync>;
+
+/// Telegram's largest file part, also grammers' default download chunk (not exported by grammers).
+const CHUNK: u64 = 512 * 1024;
+/// Largest segment a non-Premium account can upload (4000 parts x 512 KiB).
+pub const MAX_SEGMENT: u64 = 4000 * CHUNK;
+
+pub struct TelegramStore {
+    client: Client,
+    channel: PeerRef,
+    segment: u64,
+    /// Cap concurrent transfers to keep clear of FloodWait. Separate, so a slow
+    /// client-paced upload never holds up downloads.
+    upload_permits: Semaphore,
+    download_permits: Arc<Semaphore>,
+}
+
+/// The session file holds the account's auth key: whoever reads it controls the account.
+fn restrict_to_owner(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+async fn connect(session_path: &Path, api_id: i32) -> Result<(Client, Arc<SqliteSession>), BoxError> {
+    let session = Arc::new(SqliteSession::open(session_path).await?);
+    restrict_to_owner(session_path)?;
+    let SenderPool { runner, handle, .. } = SenderPool::new(Arc::clone(&session), api_id);
+    tokio::spawn(runner.run());
+    Ok((Client::new(handle), session))
+}
+
+impl TelegramStore {
+    pub async fn new(
+        session_path: &Path,
+        api_id: i32,
+        channel_id: i64,
+        segment: u64,
+        concurrency: usize,
+    ) -> Result<Self, BoxError> {
+        if !(1..=MAX_SEGMENT).contains(&segment) {
+            return Err(format!("segment size must be 1..={MAX_SEGMENT} bytes").into());
+        }
+        let (client, session) = connect(session_path, api_id).await?;
+        if !client.is_authorized().await? {
+            return Err("Telegram session is not logged in; run `mys3tele login` first".into());
+        }
+        let peer_id = PeerId::from_bot_api_dialog_id(channel_id).ok_or("MYS3_TG_CHANNEL is not a valid channel id")?;
+        let channel = match session.peer_ref(peer_id).await? {
+            Some(peer) => peer,
+            None => match client.resolve_peer(peer_id.to_ambient_ref()).await {
+                // Bots may reference a channel they belong to without an access hash.
+                Ok(peer) => peer.to_ref().await?.ok_or("channel found but not usable")?,
+                // User accounts need the hash, which the dialog list provides.
+                Err(e) => find_in_dialogs(&client, peer_id)
+                    .await
+                    .map_err(|d| format!("cannot open channel {channel_id}: {e} (dialog lookup: {d})"))?,
+            },
+        };
+        let concurrency = concurrency.max(1);
+        Ok(Self {
+            client,
+            channel,
+            segment,
+            upload_permits: Semaphore::new(concurrency),
+            download_permits: Arc::new(Semaphore::new(concurrency)),
+        })
+    }
+
+    async fn delete_messages(&self, ids: &[i32]) -> io::Result<()> {
+        for batch in ids.chunks(100) {
+            // Telegram deletes at most 100 channel messages per call.
+            self.client.delete_messages(self.channel, batch).await.map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    async fn upload_segment(&self, reader: &mut (impl tokio::io::AsyncRead + Unpin), len: u64) -> io::Result<i32> {
+        let mut segment = reader.take(len);
+        let name = format!("{}.bin", Uuid::new_v4());
+        let uploaded = self.client.upload_stream(&mut segment, len as usize, name).await?;
+        let msg = self
+            .client
+            .send_message(self.channel, InputMessage::new().document(uploaded))
+            .await
+            .map_err(io::Error::other)?;
+        Ok(msg.id())
+    }
+}
+
+/// The session only knows peers it has seen; walk the dialogs once to learn the channel.
+async fn find_in_dialogs(client: &Client, id: PeerId) -> Result<PeerRef, BoxError> {
+    let mut dialogs = client.iter_dialogs();
+    while let Some(dialog) = dialogs.next().await? {
+        if dialog.peer().id() == id {
+            return dialog.peer().to_ref().await?.ok_or_else(|| "channel found but not usable".into());
+        }
+    }
+    Err("channel not found in this account's dialogs; join it first".into())
+}
+
+fn parse_ref(blob: &str) -> io::Result<Vec<(i32, u64)>> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad telegram blob ref");
+    if blob.is_empty() {
+        return Ok(Vec::new());
+    }
+    blob.split(',')
+        .map(|seg| {
+            let (id, len) = seg.split_once(':').ok_or_else(bad)?;
+            Ok((id.parse().map_err(|_| bad())?, len.parse().map_err(|_| bad())?))
+        })
+        .collect()
+}
+
+fn format_ref(segments: &[(i32, u64)]) -> String {
+    segments.iter().map(|(id, len)| format!("{id}:{len}")).collect::<Vec<_>>().join(",")
+}
+
+#[async_trait::async_trait]
+impl BlobStore for TelegramStore {
+    async fn put(&self, data: ByteStream, size: u64) -> io::Result<String> {
+        let _permit = self.upload_permits.acquire().await.map_err(io::Error::other)?;
+        let mut reader = StreamReader::new(data);
+        let mut segments = Vec::new();
+        let result = async {
+            let mut left = size;
+            while left > 0 {
+                let len = left.min(self.segment);
+                segments.push((self.upload_segment(&mut reader, len).await?, len));
+                left -= len;
+            }
+            if reader.read(&mut [0]).await? != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "body longer than declared size"));
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            let _ = self.delete_messages(&segments.iter().map(|s| s.0).collect::<Vec<_>>()).await;
+            return Err(e);
+        }
+        Ok(format_ref(&segments))
+    }
+
+    async fn get(&self, blob: &str, offset: u64, len: u64) -> io::Result<ByteStream> {
+        let segments = parse_ref(blob)?;
+        let sizes: Vec<u64> = segments.iter().map(|s| s.1).collect();
+        let reads: Vec<_> = plan_reads(&sizes, offset..offset + len).into_iter().map(|(i, off, n)| (segments[i].0, off, n)).collect();
+        let (client, channel, permits) = (self.client.clone(), self.channel, Arc::clone(&self.download_permits));
+        // Segments are opened lazily, so each one gets a fresh file_reference.
+        Ok(stream::iter(reads)
+            .then(move |(msg_id, off, n)| read_segment(client.clone(), channel, Arc::clone(&permits), msg_id, off, n))
+            .try_flatten()
+            .boxed())
+    }
+
+    async fn delete(&self, blobs: &[String]) -> io::Result<()> {
+        let mut ids = Vec::new();
+        for blob in blobs {
+            ids.extend(parse_ref(blob)?.into_iter().map(|s| s.0));
+        }
+        self.delete_messages(&ids).await
+    }
+}
+
+/// Streams `len` bytes from `offset` of the document in message `msg_id`.
+async fn read_segment(
+    client: Client,
+    channel: PeerRef,
+    permits: Arc<Semaphore>,
+    msg_id: i32,
+    offset: u64,
+    len: u64,
+) -> io::Result<ByteStream> {
+    let msgs = client.get_messages_by_id(channel, &[msg_id]).await.map_err(io::Error::other)?;
+    let media: Media = msgs
+        .into_iter()
+        .flatten()
+        .next()
+        .and_then(|m| m.media())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("telegram message {msg_id} has no media")))?;
+    // upload.getFile needs 4 KiB-aligned offsets: start at the chunk holding `offset`.
+    let iter = client.iter_download(&media).skip_chunks((offset / CHUNK) as i32);
+    let skip = (offset % CHUNK) as usize;
+    Ok(stream::try_unfold((iter, skip, len, permits), |(mut iter, skip, left, permits)| async move {
+        if left == 0 {
+            return Ok(None);
+        }
+        // Hold a permit per API call, not per response, so slow clients do not starve others.
+        let chunk = {
+            let _permit = permits.acquire().await.map_err(io::Error::other)?;
+            iter.next().await.map_err(io::Error::other)?
+        };
+        let mut chunk = chunk.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "telegram file ended early"))?;
+        chunk.drain(..skip.min(chunk.len()));
+        chunk.truncate(left.min(chunk.len() as u64) as usize);
+        let left = left - chunk.len() as u64;
+        Ok(Some((Bytes::from(chunk), (iter, 0, left, permits))))
+    })
+    .boxed())
+}
+
+/// Interactive one-time login that stores the MTProto session on disk.
+pub async fn login(session_path: &Path, api_id: i32, api_hash: &str) -> Result<(), BoxError> {
+    let (client, _) = connect(session_path, api_id).await?;
+    if client.is_authorized().await? {
+        let me = client.get_me().await?;
+        println!(
+            "Already logged in as {} (@{}). Delete {} to switch account.",
+            me.first_name().unwrap_or("?"),
+            me.username().unwrap_or("?"),
+            session_path.display()
+        );
+        return Ok(());
+    }
+    // Read from a prompt, not argv or env, so the bot token stays out of shell history.
+    // shortcut: the bot token and 2FA password are echoed on the terminal; use a no-echo prompt if this runs on shared screens.
+    let phone = prompt("Phone number (international format) or bot token: ")?;
+    if is_bot_token(&phone) {
+        let bot = client.bot_sign_in(&phone, api_hash).await?;
+        println!("Logged in as bot @{}. Session saved to {}", bot.username().unwrap_or("?"), session_path.display());
+        return Ok(());
+    }
+    let token = client.request_login_code(&phone, api_hash).await?;
+    let code = prompt("Login code: ")?;
+    match client.sign_in(&token, &code).await {
+        Err(SignInError::PasswordRequired(password_token)) => {
+            let password = prompt("2FA password: ")?;
+            client.check_password(password_token, password.trim()).await?;
+        }
+        other => {
+            other?;
+        }
+    }
+    println!("Logged in. Session saved to {}", session_path.display());
+    Ok(())
+}
+
+/// Bot tokens look like `123456:ABC-def_...`; phone numbers never contain `:`.
+fn is_bot_token(input: &str) -> bool {
+    input.split_once(':').is_some_and(|(id, secret)| {
+        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && !secret.is_empty()
+            && secret.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
+fn prompt(message: &str) -> io::Result<String> {
+    print!("{message}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn session_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("mys3tele-session-{}", Uuid::new_v4()));
+        std::fs::write(&path, b"").unwrap();
+        restrict_to_owner(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn bot_token_detection() {
+        assert!(is_bot_token("123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"));
+        for not_bot in ["+6281234567890", "081234567890", ":abc", "12:", "ab:cd", "12:a b"] {
+            assert!(!is_bot_token(not_bot), "{not_bot}");
+        }
+    }
+
+    #[test]
+    fn blob_ref_round_trip_and_validation() {
+        let segs = vec![(10, 2_000), (11, 5)];
+        assert_eq!(parse_ref(&format_ref(&segs)).unwrap(), segs);
+        assert_eq!(parse_ref("").unwrap(), vec![]);
+        for bad in ["x", "1:", ":2", "1:2,", "1:-2", "a:1"] {
+            assert!(parse_ref(bad).is_err(), "{bad}");
+        }
+    }
+}

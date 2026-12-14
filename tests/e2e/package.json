@@ -1,0 +1,10 @@
+{
+  "name": "mys3tele-e2e",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end tests: real AWS SDK against a running gateway (see run.sh)",
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.1189.0",
+    "@aws-sdk/lib-storage": "3.1189.0"
+  }
+}
