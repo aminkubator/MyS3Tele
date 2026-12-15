@@ -60,5 +60,18 @@
     </section>
   </main>
 </div>
+
+<dialog id="confirm" aria-labelledby="confirm-text">
+  <form method="dialog">
+    <p id="confirm-text"></p>
+    <label for="confirm-input">Type <code id="confirm-phrase"></code> to confirm.</label>
+    <input id="confirm-input" autocomplete="off" spellcheck="false" autocapitalize="off">
+    <div class="tools">
+      <!-- Delete comes first so Enter submits it (only once it is enabled). -->
+      <button id="confirm-ok" value="ok" class="danger-fill" disabled>Delete</button>
+      <button value="cancel" class="secondary">Cancel</button>
+    </div>
+  </form>
+</dialog>
 </body>
 </html>

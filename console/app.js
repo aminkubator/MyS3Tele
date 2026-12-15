@@ -117,6 +117,31 @@ function link(label, onClick) {
   return a;
 }
 
+const CODE_CHARS = "abcdefghjkmnpqrstuvwxyz23456789"; // no look-alikes such as 0/o or 1/l
+
+function shortCode() {
+  const bytes = crypto.getRandomValues(new Uint8Array(10));
+  const length = 5 + (bytes[0] % 5); // 5..9
+  return [...bytes.slice(1, 1 + length)].map((b) => CODE_CHARS[b % CODE_CHARS.length]).join("");
+}
+
+/** Resolves true only if the user typed the name (or its short code) and pressed Delete. */
+function confirmByTyping(message, name) {
+  // Long, empty or hard-to-type names (spaces, emoji, invisible characters) get a short code instead.
+  const phrase = /^[\x21-\x7E]{1,24}$/.test(name) ? name : shortCode();
+  const dialog = $("confirm"), input = $("confirm-input"), ok = $("confirm-ok");
+  $("confirm-text").textContent = message;
+  $("confirm-phrase").textContent = phrase;
+  input.value = "";
+  ok.disabled = true;
+  input.oninput = () => { ok.disabled = input.value !== phrase; };
+  dialog.returnValue = "";
+  dialog.showModal();
+  input.focus();
+  return new Promise((resolve) => dialog.addEventListener("close",
+    () => resolve(dialog.returnValue === "ok" && input.value === phrase), { once: true }));
+}
+
 function dangerButton(label, onClick) {
   const b = el("button", { textContent: label, className: "danger" });
   b.addEventListener("click", () => onClick().catch(report));
@@ -153,7 +178,7 @@ async function listBuckets() {
       el("td", {}, link(name, () => open(name))),
       el("td", { textContent: formatDate(text(b, "CreationDate")) }),
       el("td", { className: "num" }, dangerButton("Delete", async () => {
-        if (!confirm(`Delete bucket "${name}"? It must be empty.`)) return;
+        if (!(await confirmByTyping(`Delete bucket "${name}"? It must be empty.`, name))) return;
         await s3("DELETE", `/${encodeURIComponent(name)}`);
         await listBuckets();
       })));
@@ -182,7 +207,7 @@ async function listObjects(append) {
       el("td", { className: "num", textContent: formatBytes(Number(text(o, "Size"))) }),
       el("td", { textContent: formatDate(text(o, "LastModified")) }),
       el("td", { className: "num" }, dangerButton("Delete", async () => {
-        if (!confirm(`Delete "${key}"?`)) return;
+        if (!(await confirmByTyping(`Delete "${key}"? This cannot be undone.`, name))) return;
         await s3("DELETE", objectPath(key));
         state.token = null;
         await listObjects(false);
