@@ -128,6 +128,13 @@ impl TelegramStore {
     }
 }
 
+/// A flood wait longer than grammers sleeps through becomes `ResourceBusy`, which the S3 layer
+/// answers with `503 SlowDown`: S3 SDKs retry that with backoff instead of failing the upload.
+fn throttled(e: io::Error) -> io::Error {
+    let flood = e.get_ref().and_then(|inner| inner.downcast_ref::<grammers_client::InvocationError>()).is_some_and(|err| err.is("FLOOD_*"));
+    if flood { io::Error::new(io::ErrorKind::ResourceBusy, e) } else { e }
+}
+
 /// The session only knows peers it has seen; walk the dialogs once to learn the channel.
 async fn find_in_dialogs(client: &Client, id: PeerId) -> Result<PeerRef, BoxError> {
     let mut dialogs = client.iter_dialogs();
@@ -177,7 +184,7 @@ impl BlobStore for TelegramStore {
         .await;
         if let Err(e) = result {
             let _ = self.delete_messages(&segments.iter().map(|s| s.0).collect::<Vec<_>>()).await;
-            return Err(e);
+            return Err(throttled(e));
         }
         Ok(format_ref(&segments))
     }
@@ -391,6 +398,18 @@ fn prompt(message: &str) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flood_waits_become_resource_busy() {
+        let rpc = |message: &str| {
+            let tl = grammers_client::tl::types::RpcError { error_code: 420, error_message: message.into() };
+            io::Error::other(grammers_client::InvocationError::Rpc(tl.into()))
+        };
+        assert_eq!(throttled(rpc("FLOOD_WAIT_3600")).kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(throttled(rpc("FLOOD_PREMIUM_WAIT_5")).kind(), io::ErrorKind::ResourceBusy);
+        assert_ne!(throttled(rpc("CHAT_WRITE_FORBIDDEN")).kind(), io::ErrorKind::ResourceBusy);
+        assert_ne!(throttled(io::Error::other("network down")).kind(), io::ErrorKind::ResourceBusy);
+    }
 
     #[cfg(unix)]
     #[test]

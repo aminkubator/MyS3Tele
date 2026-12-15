@@ -41,6 +41,15 @@ fn internal(e: impl std::fmt::Display) -> S3Error {
     s3_error!(InternalError)
 }
 
+/// A failed backend write: `503 SlowDown` when the backend is rate-limiting (S3 SDKs retry it).
+fn write_failed(e: std::io::Error) -> S3Error {
+    warn!("blob upload failed: {e}");
+    if e.kind() == std::io::ErrorKind::ResourceBusy {
+        return s3_error!(SlowDown, "the storage backend asks to slow down; retry later");
+    }
+    s3_error!(InternalError, "storage backend write failed")
+}
+
 fn hex(md5: [u8; 16]) -> String {
     format!("{:032x}", u128::from_be_bytes(md5))
 }
@@ -259,10 +268,7 @@ impl Gateway {
             .map_err(std::io::Error::other)
             .boxed();
         let conn = self.meta.bucket_connection(bucket).await.map_err(internal)?;
-        let blob = self.stores.put(conn, data, size).await.map_err(|e| {
-            warn!("blob upload failed: {e}");
-            s3_error!(InternalError, "storage backend write failed")
-        })?;
+        let blob = self.stores.put(conn, data, size).await.map_err(write_failed)?;
 
         let (md5, hasher) = std::mem::replace(&mut *state.lock().expect("hasher lock"), (Md5::new(), ChecksumHasher::default()));
         let md5 = md5.finalize();
@@ -566,6 +572,7 @@ impl S3 for Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use s3s::S3ErrorCode;
 
     #[test]
     fn multipart_etag_matches_aws() {
@@ -577,5 +584,12 @@ mod tests {
         assert_eq!(etag, format!("{}-2", hex(md5.finalize())));
         assert!(multipart_etag(&["zz"]).is_none());
         assert!(multipart_etag(&["zz0175b9c0f1b6a831c399e269772661"]).is_none());
+    }
+
+    #[test]
+    fn rate_limited_writes_ask_clients_to_retry() {
+        let busy = std::io::Error::new(std::io::ErrorKind::ResourceBusy, "flood");
+        assert_eq!(*write_failed(busy).code(), S3ErrorCode::SlowDown);
+        assert_eq!(*write_failed(std::io::Error::other("disk")).code(), S3ErrorCode::InternalError);
     }
 }

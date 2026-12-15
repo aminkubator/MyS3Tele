@@ -8,6 +8,8 @@ import {
   CompleteMultipartUploadCommand,
 } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
+// Already installed with client-s3: what @aws-sdk/s3-request-presigner uses underneath.
+import { SignatureV4 } from "@smithy/signature-v4";
 
 const s3 = new S3Client({
   endpoint: process.env.S3_ENDPOINT, region: "us-east-1", forcePathStyle: true,
@@ -32,6 +34,34 @@ assert.equal(head.ContentType, "text/plain");
 const part = await s3.send(new GetObjectCommand({ Bucket: B, Key: "docs/a.txt", Range: "bytes=6-13" }));
 assert.equal((await text(part)).toString(), "telegram");
 assert.equal(part.ContentRange, `bytes 6-13/${small.length}`);
+
+// Presigned URLs (e.g. Laravel's temporaryUrl, signed for an unsigned payload like every S3 presigner):
+// GET and PUT work; a tampered signature, another key or an expired URL is refused
+class NodeSha256 {
+  constructor(secret) { this.h = secret ? crypto.createHmac("sha256", secret) : crypto.createHash("sha256"); }
+  update(data) { this.h.update(data); }
+  async digest() { return new Uint8Array(this.h.digest()); }
+}
+const signer = new SignatureV4({ service: "s3", region: "us-east-1", sha256: NodeSha256,
+  credentials: { accessKeyId: "testkey", secretAccessKey: "testsecret123456" } });
+const endpoint = new URL(process.env.S3_ENDPOINT);
+const presign = async (method, key, expiresIn, signingDate = new Date()) => {
+  const r = await signer.presign({ method, protocol: endpoint.protocol, hostname: endpoint.hostname, port: Number(endpoint.port),
+    path: `/${B}/${key}`, query: {}, headers: { host: endpoint.host, "x-amz-content-sha256": "UNSIGNED-PAYLOAD" } }, { expiresIn, signingDate });
+  return `${endpoint.origin}${r.path}?${new URLSearchParams(r.query)}`;
+};
+const getUrl = await presign("GET", "docs/a.txt", 60);
+const viaUrl = await fetch(getUrl);
+assert.equal(viaUrl.status, 200);
+assert.deepEqual(Buffer.from(await viaUrl.arrayBuffer()), small);
+assert.equal((await fetch(getUrl.replace(/X-Amz-Signature=[0-9a-f]/, (m) => m.slice(0, -1) + (m.endsWith("0") ? "1" : "0")))).status, 403);
+assert.equal((await fetch(getUrl.replace("docs/a.txt", "docs/other.txt"))).status, 403, "signature binds the key");
+const expired = await presign("GET", "docs/a.txt", 60, new Date(Date.now() - 3600 * 1000));
+assert.equal((await fetch(expired)).status, 403, "expired");
+const putUrl = await presign("PUT", "docs/presigned.txt", 60);
+assert.equal((await fetch(putUrl, { method: "PUT", body: "uploaded via presigned url" })).status, 200);
+assert.equal((await text(await s3.send(new GetObjectCommand({ Bucket: B, Key: "docs/presigned.txt" })))).toString(), "uploaded via presigned url");
+await s3.send(new DeleteObjectCommand({ Bucket: B, Key: "docs/presigned.txt" }));
 
 // Multipart (3 parts of 5 MiB + tail), then ranged read across a part boundary
 const big = crypto.randomBytes(16 * 1024 * 1024 + 123);

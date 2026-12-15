@@ -13,6 +13,10 @@ Backend hanya menyimpan **blob tanpa nama yang tidak berubah**. Semua urusan S3 
 
 ListBuckets, CreateBucket, HeadBucket, DeleteBucket, PutObject, GetObject (+Range), HeadObject, DeleteObject, DeleteObjects, CopyObject, ListObjects (V1), ListObjectsV2, CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload.
 
+**Presigned URL** (mis. `Storage::temporaryUrl()` di Laravel) untuk GET dan PUT didukung; URL yang diubah, untuk key lain, atau kedaluwarsa ditolak.
+
+Bila Telegram membalas FloodWait lebih lama dari yang ditunggu otomatis, upload dijawab `503 SlowDown` (bagian yang sempat terkirim dihapus). SDK S3 mengulang respons itu sendiri dengan jeda.
+
 Integritas data: Content-MD5 dan semua `x-amz-checksum-*` (termasuk trailer aws-chunked yang dikirim SDK AWS baru) diverifikasi. Kalau tidak cocok, respons `BadDigest` dan blob dibuang. Operasi lain mengembalikan `NotImplemented`.
 
 ## Menjalankan
