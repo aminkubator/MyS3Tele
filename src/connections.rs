@@ -321,8 +321,12 @@ impl Connections {
         if !valid_name(name) {
             return Err("the name must be 1-64 printable characters".into());
         }
-        if api_hash.len() != 32 || !api_hash.bytes().all(|b| b.is_ascii_hexdigit()) || !printable(login, 128) {
-            return Err("API hash is 32 hex characters (from my.telegram.org); give a bot token or a phone number".into());
+        if api_hash.len() != 32 || !api_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let got = api_hash.chars().count();
+            return Err(format!("the API hash is \"App api_hash\" from my.telegram.org: 32 characters, 0-9 and a-f (got {got} characters)"));
+        }
+        if !printable(login, 128) {
+            return Err("give a bot token (from @BotFather) or a phone number".into());
         }
         if self.meta.connections().await.map_err(err)?.iter().any(|p| p.name == name) {
             return Err("that name is taken".into());
