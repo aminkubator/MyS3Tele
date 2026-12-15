@@ -37,19 +37,22 @@ td.num { text-align: right; white-space: nowrap; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 8px 0 0; }
 dt { color: var(--muted); }
 dd { margin: 0; font-family: ui-monospace, monospace; word-break: break-all; }
-.status { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; max-width: 520px; }
+.status-cards { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }
+.status { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; flex: 0 1 460px; }
+.status h3 { margin: 0 0 8px; font-size: 15px; overflow-wrap: anywhere; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 20px; max-width: 480px; width: calc(100% - 32px); }
 dialog::backdrop { background: rgb(0 0 0 / 50%); }
 dialog p { margin: 0 0 12px; word-break: break-all; }
 dialog input { width: 100%; margin: 6px 0 16px; }
-dialog code { font-family: ui-monospace, monospace; background: var(--bg); padding: 1px 4px; border-radius: 4px; word-break: break-all; }
+dialog code, .hint code { font-family: ui-monospace, monospace; background: var(--bg); padding: 1px 4px; border-radius: 4px; word-break: break-all; }
 button.danger-fill { background: var(--danger); }
 button.secondary { background: var(--line); color: var(--text); }
-button:disabled { opacity: 0.5; cursor: not-allowed; }
+button:disabled, .button:has(input:disabled) { opacity: 0.5; cursor: not-allowed; }
 .ok { color: #2e9d5b; }
 .bad { color: var(--danger); }
 h3 { margin: 24px 0 12px; font-size: 16px; }
 .stack { display: flex; flex-direction: column; gap: 10px; max-width: 560px; }
 .stack label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); }
 .hint { color: var(--muted); margin: 0; }
+#upload-bar { width: 200px; height: 8px; accent-color: var(--accent); }

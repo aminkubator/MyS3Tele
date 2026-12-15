@@ -90,6 +90,29 @@ mys3tele serve
 
 `restore` menolak menimpa DB yang ada (termasuk file `-wal`/`-shm` sisa). Perubahan setelah backup terakhir (maksimal satu interval) tidak ikut terpulihkan.
 
+## Pindah server
+
+Untuk memindahkan gateway ke komputer lain tanpa kehilangan apa pun:
+
+1. Di console lama, menu **Status** → **Move to another server**: isi password (minimal 16 karakter) lalu **Export**.
+   File `mys3tele-export.mys3` berisi snapshot metadata DB, encryption key, session Telegram backend environment,
+   semua rahasia koneksi (`MYS3_CONN_DIR`), dan variabel `MYS3_*`/`TG_*` (kecuali path dan `MYS3_ENCRYPTION_KEY`),
+   semuanya dienkripsi dengan password itu (PBKDF2-SHA256 600.000 iterasi + ChaCha20-Poly1305).
+2. Salin file ke server baru, lalu **sebelum** `serve` pertama:
+
+   ```bash
+   mys3tele import mys3tele-export.mys3   # menanyakan password
+   ```
+
+   Import menulis ke `MYS3_DB`, `MYS3_KEY_FILE`, `MYS3_TG_SESSION`, `MYS3_CONN_DIR` (default: folder saat ini) dan
+   `mys3tele.env`, semuanya 0600, dan menolak bila salah satunya sudah ada.
+3. **Matikan server lama untuk selamanya**: dua server dengan session Telegram yang sama bisa membuat session dicabut Telegram,
+   dan keduanya akan menimpa backup DB yang sama.
+4. Periksa `mys3tele.env` (misalnya `MYS3_LOCAL_DIR` atau alamat listen), lalu `source mys3tele.env && mys3tele serve`.
+
+Siapa pun yang memegang file export **dan** password-nya menguasai seluruh storage. Simpan password di password manager,
+dan hapus file export setelah import berhasil. Perubahan setelah export (upload baru) tidak ikut; export ulang tepat sebelum pindah.
+
 ## Web console
 
 Buka `http://127.0.0.1:9001` dan login dengan root key. Menu:

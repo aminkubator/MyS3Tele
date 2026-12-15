@@ -16,6 +16,7 @@ use tracing::warn;
 use crate::auth::KeyAuth;
 use crate::connections::{Added, Connections, valid_name};
 use crate::meta::Meta;
+use crate::migrate::{self, Paths};
 use crate::s3::Gateway;
 
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
@@ -38,7 +39,8 @@ pub struct Console {
     started: Instant,
     /// The backend configured by environment variables, if any.
     backend: Option<String>,
-    db_path: String,
+    /// Where the DB, secrets and key live: the DB size and exports read them.
+    paths: Paths,
     connections: Arc<Connections>,
 }
 
@@ -104,7 +106,7 @@ impl Console {
         gateway: Gateway,
         auth: Arc<KeyAuth>,
         backend: Option<String>,
-        db_path: String,
+        paths: Paths,
         connections: Arc<Connections>,
     ) -> Self {
         let meta = Arc::clone(&gateway.meta);
@@ -115,7 +117,7 @@ impl Console {
             sessions: Mutex::default(),
             started: Instant::now(),
             backend,
-            db_path,
+            paths,
             connections,
         }
     }
@@ -187,6 +189,7 @@ impl Console {
                 Ok(self.delete_connection(&p["/api/connections/".len()..]).await)
             }
             (&Method::POST, "/api/key") => Ok(self.set_key(req).await),
+            (&Method::POST, "/api/export") => Ok(self.export(req).await),
             (&Method::GET, "/api/buckets") => self.list_buckets().await,
             (&Method::POST, "/api/buckets") => self.create_bucket(req).await,
             (&Method::GET, "/api/keys") => self.list_keys().await,
@@ -269,7 +272,7 @@ impl Console {
 
     async fn status(&self) -> crate::meta::Result<Resp> {
         let stats = self.meta.stats().await?;
-        let db_bytes = tokio::fs::metadata(&self.db_path)
+        let db_bytes = tokio::fs::metadata(&self.paths.db)
             .await
             .map_or(0, |m| m.len());
         Ok(json_resp(
@@ -278,10 +281,13 @@ impl Console {
                 "version": env!("CARGO_PKG_VERSION"),
                 "backend": self.backend,
                 "uptime_secs": self.started.elapsed().as_secs(),
-                "buckets": stats.buckets,
-                "objects": stats.objects,
-                "bytes": stats.bytes,
-                "multipart_uploads": stats.uploads,
+                "usage": stats.usage.iter().map(|u| json!({
+                    "connection": u.connection,
+                    "buckets": u.buckets,
+                    "objects": u.objects,
+                    "bytes": u.bytes,
+                    "multipart_uploads": u.uploads,
+                })).collect::<Vec<_>>(),
                 "access_keys": stats.access_keys,
                 "db_bytes": db_bytes,
             }),
@@ -291,18 +297,11 @@ impl Console {
     /// The environment-configured backend's live state. Separate from `/api/status`, which the
     /// page also uses as a cheap login probe.
     async fn connection(&self) -> Resp {
-        if self.backend.is_none() {
-            let detail = "none configured by environment variables (see Connections)";
-            return json_resp(StatusCode::OK, json!({ "checked": false, "detail": detail }));
-        }
         let (ok, detail) = match self.connections.check(None).await {
             Ok(detail) => (true, detail),
             Err(e) => (false, e),
         };
-        json_resp(
-            StatusCode::OK,
-            json!({ "checked": true, "ok": ok, "detail": detail }),
-        )
+        json_resp(StatusCode::OK, json!({ "ok": ok, "detail": detail }))
     }
 
     async fn list_connections(&self) -> crate::meta::Result<Resp> {
@@ -347,7 +346,10 @@ impl Console {
         };
         let field = |name: &str| body[name].as_str().unwrap_or_default();
         let result = match field("kind") {
-            "local" => self.connections.add_local(field("name"), field("dir")).await.map(Added::Done),
+            "local" => {
+                let added = self.connections.add_local(field("name"), field("dir")).await;
+                added.map(Added::Done)
+            }
             "rclone" => {
                 let Some(params) = string_map(&body["params"]) else {
                     return error(StatusCode::BAD_REQUEST, "params must be an object of strings");
@@ -362,7 +364,12 @@ impl Console {
                     return error(StatusCode::BAD_REQUEST, "API ID and channel ID are numbers");
                 };
                 let (name, hash, login) = (field("name"), field("api_hash"), field("login"));
-                self.connections.add_telegram(name, api_id, hash.trim(), channel, login.trim()).await
+                let added = self
+                    .connections
+                    .add_telegram(name, api_id, hash.trim(), channel, login.trim())
+                    .await;
+                log_telegram_failure(&added);
+                added
             }
             _ => return error(StatusCode::BAD_REQUEST, "unknown connection kind"),
         };
@@ -374,7 +381,41 @@ impl Console {
             return error(StatusCode::BAD_REQUEST, "invalid JSON");
         };
         let field = |name: &str| body[name].as_str().unwrap_or_default();
-        added(self.connections.answer(field("draft"), field("answer")).await)
+        let result = self.connections.answer(field("draft"), field("answer")).await;
+        log_telegram_failure(&result);
+        added(result)
+    }
+
+    /// The whole server's DB, secrets and key in one file sealed with the given password.
+    async fn export(&self, req: Request<Body>) -> Resp {
+        let Some(body) = read_json(req).await else {
+            return error(StatusCode::BAD_REQUEST, "invalid JSON");
+        };
+        let field = |name: &str| body[name].as_str().unwrap_or_default();
+        // A session alone must not hand out every secret: ask for the root key again.
+        if !self.auth.is_root(field("access_key"), field("secret_key")) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            return error(StatusCode::FORBIDDEN, "wrong root access key or secret key");
+        }
+        let password = field("password");
+        if let Err(e) = migrate::check_password(password) {
+            return error(StatusCode::BAD_REQUEST, &e);
+        }
+        let key = self.connections.master().map(|k| k.encode());
+        match migrate::export(&self.meta, &self.paths, key, password).await {
+            Ok(file) => {
+                let mut resp = respond(StatusCode::OK, "application/octet-stream", file);
+                resp.headers_mut().insert(
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("attachment; filename=\"mys3tele-export.mys3\""),
+                );
+                resp
+            }
+            Err(e) => {
+                warn!("export failed: {e}");
+                error(StatusCode::INTERNAL_SERVER_ERROR, "export failed; see the server log")
+            }
+        }
     }
 
     /// Sets the encryption key: the given one, or a generated one that is returned once.
@@ -514,6 +555,14 @@ fn bucket_list(value: Option<&Value>) -> Option<Vec<String>> {
     Some(names)
 }
 
+/// Telegram errors name the failing step (e.g. `PHONE_CODE_EXPIRED`), never a token or code.
+/// rclone ones are not logged: they quote rclone's output, which may echo an option value.
+fn log_telegram_failure(result: &Result<Added, String>) {
+    if let Err(e) = result {
+        warn!("adding a Telegram connection failed: {e}");
+    }
+}
+
 fn added(result: Result<Added, String>) -> Resp {
     match result {
         Ok(Added::Done(id)) => json_resp(StatusCode::CREATED, json!({ "id": id })),
@@ -567,7 +616,35 @@ mod tests {
         };
         let auth = Arc::new(KeyAuth::new(ROOT.0.into(), ROOT.1.into(), meta).unwrap());
         let backend = Some("local".to_owned());
-        Console::new(gateway, auth, backend, ":memory:".into(), connections)
+        let paths = Paths {
+            db: dir.join("m.db").display().to_string(),
+            session: dir.join("tg.session"),
+            conn_dir: dir.join("secrets"),
+            key_file: dir.join("key"),
+            env_file: dir.join("env"),
+        };
+        Console::new(gateway, auth, backend, paths, connections)
+    }
+
+    #[tokio::test]
+    async fn export_needs_the_root_key_a_long_password_and_a_session() {
+        let c = console().await;
+        let request = |secret: &str, password: &str| {
+            json!({ "access_key": ROOT.0, "secret_key": secret, "password": password })
+        };
+        let long = "a long enough password";
+        let (status, _) = call(&c, Method::POST, "/api/export", request(ROOT.1, "short")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(&c, Method::POST, "/api/export", request("wrong", long)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let body = request(ROOT.1, long).to_string();
+        let resp = c.handle(req(Method::POST, "/api/export", None, &body)).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let cookie = session(&c).await;
+        let resp = c.handle(req(Method::POST, "/api/export", Some(&cookie), &body)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let disposition = resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap();
+        assert!(disposition.starts_with("attachment"), "{disposition}");
     }
 
     async fn session(c: &Console) -> String {
@@ -656,7 +733,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             body,
-            json!({ "checked": true, "ok": true, "detail": "local directory" })
+            json!({ "ok": true, "detail": "local directory" })
         );
     }
 

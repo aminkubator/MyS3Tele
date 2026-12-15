@@ -118,14 +118,20 @@ pub struct Profile {
     pub buckets: i64,
 }
 
-#[derive(Default)]
 pub struct Stats {
+    pub access_keys: i64,
+    /// One row per connection that has buckets or blobs.
+    pub usage: Vec<Usage>,
+}
+
+/// What one connection holds. `connection` is `None` for the environment-configured backend.
+pub struct Usage {
+    pub connection: Option<i64>,
     pub buckets: i64,
     pub objects: i64,
     /// Bytes actually held by the backend: shared (copied) blobs count once.
     pub bytes: i64,
     pub uploads: i64,
-    pub access_keys: i64,
 }
 
 pub struct Meta {
@@ -562,11 +568,18 @@ impl Meta {
 
     pub async fn stats(&self) -> Result<Stats> {
         let conn = self.conn.lock().await;
-        let sql = "SELECT (SELECT COUNT(*) FROM buckets), (SELECT COUNT(*) FROM objects), \
-                   (SELECT COALESCE(SUM(size), 0) FROM (SELECT blob, size FROM pieces UNION SELECT blob, size FROM parts)), \
-                   (SELECT COUNT(*) FROM uploads), (SELECT COUNT(*) FROM access_keys)";
-        let row = conn.query(sql, ()).await?.next().await?.expect("aggregate returns one row");
-        Ok(Stats { buckets: row.get(0)?, objects: row.get(1)?, bytes: row.get(2)?, uploads: row.get(3)?, access_keys: row.get(4)? })
+        let access_keys = conn.query("SELECT COUNT(*) FROM access_keys", ()).await?.next().await?.expect("aggregate returns one row").get(0)?;
+        // Buckets, objects and uploads count where their bucket stores data; bytes count where the
+        // blob lives (its `@<id>:` ref prefix), since a copy can share a blob across connections.
+        let sql = "SELECT conn, SUM(b), SUM(o), SUM(n), SUM(u) FROM ( \
+                   SELECT connection AS conn, 1 AS b, 0 AS o, 0 AS n, 0 AS u FROM buckets \
+                   UNION ALL SELECT k.connection, 0, 1, 0, 0 FROM objects x JOIN buckets k ON k.name = x.bucket \
+                   UNION ALL SELECT k.connection, 0, 0, 0, 1 FROM uploads x JOIN buckets k ON k.name = x.bucket \
+                   UNION ALL SELECT CASE WHEN blob LIKE '@%' THEN CAST(substr(blob, 2, instr(blob, ':') - 2) AS INTEGER) END, 0, 0, size, 0 \
+                   FROM (SELECT blob, size FROM pieces UNION SELECT blob, size FROM parts) \
+                   ) GROUP BY conn ORDER BY conn";
+        let usage = rows(&conn, sql, (), |r| Ok(Usage { connection: r.get(0)?, buckets: r.get(1)?, objects: r.get(2)?, bytes: r.get(3)?, uploads: r.get(4)? })).await?;
+        Ok(Stats { access_keys, usage })
     }
 
     /// Drops a multipart upload. Freed blobs go to the deletion queue.
@@ -624,8 +637,13 @@ mod tests {
         assert_eq!(meta.keys().await.unwrap()[0].name, "laravel");
         // A copy shares its blob, so it adds an object but no stored bytes.
         meta.put_object("b", "copy", "e", None, &piece("blob0"), None).await.unwrap();
+        let id = meta.create_connection("disk", "local", "{}").await.unwrap().unwrap();
+        assert!(meta.create_bucket("on-disk", Some(id)).await.unwrap());
+        meta.put_object("on-disk", "k", "e", None, &[Piece { blob: format!("@{id}:z"), size: 5 }], None).await.unwrap();
         let stats = meta.stats().await.unwrap();
-        assert_eq!((stats.buckets, stats.objects, stats.bytes, stats.access_keys), (1, 3, 2, 1));
+        let usage: Vec<_> = stats.usage.iter().map(|u| (u.connection, u.buckets, u.objects, u.bytes, u.uploads)).collect();
+        assert_eq!(usage, [(None, 1, 3, 2, 0), (Some(id), 1, 1, 5, 0)]);
+        assert_eq!(stats.access_keys, 1);
         assert!(meta.delete_key("AK1").await.unwrap());
         assert!(!meta.delete_key("AK1").await.unwrap());
         assert!(!meta.key_exists("AK1").await.unwrap());

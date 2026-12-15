@@ -6,6 +6,7 @@ mod backup;
 mod connections;
 mod console;
 mod meta;
+mod migrate;
 mod s3;
 mod store;
 
@@ -48,12 +49,13 @@ fn parsed<T: std::str::FromStr>(name: &str, default: &str) -> Result<T, BoxError
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
-    let session = PathBuf::from(var_or("MYS3_TG_SESSION", "telegram.session"));
+    let session = migrate::Paths::from_env().session;
     match env::args().nth(1).as_deref() {
         Some("login") => telegram::login(&session, parsed("TG_API_ID", "")?, &var("TG_API_HASH")?).await,
         Some("restore") => restore(session).await,
+        Some("import") => import(),
         None | Some("serve") => serve(session).await,
-        Some(other) => Err(format!("unknown command {other:?}; use `serve`, `login` or `restore [n]`").into()),
+        Some(other) => Err(format!("unknown command {other:?}; use `serve`, `login`, `restore [n]` or `import <file>`").into()),
     }
 }
 
@@ -79,13 +81,56 @@ async fn restore(session: PathBuf) -> Result<(), BoxError> {
         Some((key, _)) => Arc::new(EncryptedStore::new(store, MasterKey::parse(key)?)),
         None => store,
     };
-    let db_path = var_or("MYS3_DB", "mys3tele.db");
+    let db_path = migrate::Paths::from_env().db;
     backup::restore(&*store, &db_path, index).await.map_err(|e| match key {
         None => format!("{e} (encrypted backups also need MYS3_ENCRYPTION_KEY or the key file)"),
         Some(_) => e,
     })?;
     println!("Restored backup {index} to {db_path}. Start `serve` with the same encryption key.");
     Ok(())
+}
+
+/// `import <file>`: unpacks a console export onto this machine, before its first `serve`.
+fn import() -> Result<(), BoxError> {
+    let file = env::args().nth(2).ok_or("usage: mys3tele import <export file>")?;
+    let password = read_password("Export password: ")?;
+    let paths = migrate::Paths::from_env();
+    for path in migrate::import(Path::new(&file), &password, &paths)? {
+        println!("wrote {}", path.display());
+    }
+    println!(
+        "\nNext:\n  1. Stop the old server for good: two servers sharing a Telegram session can get it revoked.\n  \
+         2. Review {env}, then `source {env}` and run `mys3tele serve`.",
+        env = paths.env_file.display()
+    );
+    Ok(())
+}
+
+/// One line from stdin, not echoed when stdin is a terminal.
+fn read_password(prompt: &str) -> Result<String, BoxError> {
+    use std::io::{IsTerminal, Write};
+    use std::process::Command;
+    eprint!("{prompt}");
+    std::io::stderr().flush()?;
+    let terminal = std::io::stdin().is_terminal();
+    if terminal {
+        let _ = Command::new("stty").arg("-echo").status();
+        // Ctrl-C would otherwise leave the terminal without echo.
+        tokio::spawn(async {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                let _ = Command::new("stty").arg("echo").status();
+                std::process::exit(130);
+            }
+        });
+    }
+    let mut line = String::new();
+    let read = std::io::stdin().read_line(&mut line);
+    if terminal {
+        let _ = Command::new("stty").arg("echo").status();
+        eprintln!();
+    }
+    read?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 /// The backend configured by environment variables, if any. Without MYS3_BACKEND it is
@@ -113,7 +158,8 @@ async fn backend(session: &Path) -> Result<Option<(Arc<dyn BlobStore>, &'static 
 }
 
 async fn serve(session: PathBuf) -> Result<(), BoxError> {
-    let db_path = var_or("MYS3_DB", "mys3tele.db");
+    let paths = migrate::Paths::from_env();
+    let db_path = paths.db.clone();
     let meta = Arc::new(meta::Meta::open(&db_path).await?);
     let key = load_key()?;
     let master = match &key {
@@ -136,8 +182,8 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
     let connections = Arc::new(connections::Connections::new(
         Arc::clone(&meta),
         Arc::clone(&stores),
-        PathBuf::from(var_or("MYS3_CONN_DIR", "connections")),
-        PathBuf::from(var_or("MYS3_KEY_FILE", "mys3tele.key")),
+        paths.conn_dir.clone(),
+        paths.key_file.clone(),
         master,
     ));
     connections.open_all().await?;
@@ -175,7 +221,7 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
         }
     });
 
-    let console = Arc::new(console::Console::new(gateway.clone(), Arc::clone(&auth), backend, db_path, connections));
+    let console = Arc::new(console::Console::new(gateway.clone(), Arc::clone(&auth), backend, paths, connections));
     let service = {
         let mut b = S3ServiceBuilder::new(gateway);
         b.set_auth(auth::Shared(Arc::clone(&auth)));

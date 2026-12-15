@@ -6,6 +6,11 @@
 *.db-*
 /data
 .env
+# Encryption key, connection secrets, and console exports (all secrets).
+*.key
+/connections
+mys3tele.env
+*.mys3
 
 # e2e test dependencies
 node_modules/

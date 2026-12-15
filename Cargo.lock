@@ -1259,6 +1259,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libsql",
+ "pbkdf2",
  "s3s",
  "serde_json",
  "sha2",

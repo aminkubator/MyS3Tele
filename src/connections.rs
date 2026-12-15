@@ -68,13 +68,13 @@ fn remove_session(path: &Path) {
 }
 
 /// Creates `path` with `contents`, readable by the owner only; fails if it exists.
-fn write_new_secret(path: &Path, contents: &str) -> std::io::Result<()> {
+pub fn write_new_secret(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(contents.as_bytes())
+    options.open(path)?.write_all(contents.as_ref())
 }
 
 struct Draft {
@@ -115,7 +115,7 @@ impl Connections {
         self.key.read().expect("key lock").as_ref().map(|(_, source)| *source)
     }
 
-    fn master(&self) -> Option<MasterKey> {
+    pub fn master(&self) -> Option<MasterKey> {
         self.key.read().expect("key lock").as_ref().map(|(key, _)| key.clone())
     }
 
@@ -196,7 +196,7 @@ impl Connections {
         };
         let master = MasterKey::parse(&b64)?;
         // File first: a DB bound to a key that was never saved would refuse every key after.
-        write_new_secret(&self.key_file, &format!("{b64}\n")).map_err(|e| format!("cannot write {}: {e}", self.key_file.display()))?;
+        write_new_secret(&self.key_file, format!("{b64}\n")).map_err(|e| format!("cannot write {}: {e}", self.key_file.display()))?;
         if let Err(e) = master.bind(&self.meta).await {
             let _ = std::fs::remove_file(&self.key_file);
             return Err(e);

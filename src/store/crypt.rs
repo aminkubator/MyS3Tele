@@ -44,6 +44,11 @@ impl MasterKey {
         Ok(Self(key.try_into().map_err(|_| "the encryption key must decode to exactly 32 bytes")?))
     }
 
+    /// The form `parse` reads.
+    pub fn encode(&self) -> String {
+        base64_simd::STANDARD.encode_to_string(self.0)
+    }
+
     fn mac(&self, domain: &[u8], data: &[u8]) -> [u8; 32] {
         let mut mac = <Hmac<Sha256>>::new_from_slice(&self.0).expect("HMAC takes any key length");
         mac.update(domain);

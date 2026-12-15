@@ -105,6 +105,16 @@ impl TelegramStore {
         Ok(())
     }
 
+    /// The pinned message when it is our backup pointer.
+    async fn our_pinned(&self) -> io::Result<Option<grammers_client::message::Message>> {
+        match self.client.get_pinned_message(self.channel).await {
+            Ok(pinned) => Ok(pinned.filter(|m| m.text().starts_with(POINTER_TAG))),
+            // A channel that never had a pinned message answers this instead of an empty list.
+            Err(e) if e.is("MESSAGE_IDS_EMPTY") => Ok(None),
+            Err(e) => Err(io::Error::other(e)),
+        }
+    }
+
     async fn upload_segment(&self, reader: &mut (impl tokio::io::AsyncRead + Unpin), len: u64) -> io::Result<i32> {
         let mut segment = reader.take(len);
         let name = format!("{}.bin", Uuid::new_v4());
@@ -205,15 +215,13 @@ impl BlobStore for TelegramStore {
 
     /// The channel's pinned message, if it is ours (the user may pin other things).
     async fn pointer(&self) -> io::Result<Option<String>> {
-        let pinned = self.client.get_pinned_message(self.channel).await.map_err(io::Error::other)?;
-        Ok(pinned.map(|m| m.text().to_owned()).filter(|t| t.starts_with(POINTER_TAG)))
+        Ok(self.our_pinned().await?.map(|m| m.text().to_owned()))
     }
 
     /// Edits our pinned message in place, so routine backups add no "pinned" service messages.
     async fn set_pointer(&self, text: &str) -> io::Result<()> {
         debug_assert!(text.starts_with(POINTER_TAG));
-        let pinned = self.client.get_pinned_message(self.channel).await.map_err(io::Error::other)?;
-        match pinned.filter(|m| m.text().starts_with(POINTER_TAG)) {
+        match self.our_pinned().await? {
             Some(msg) => self.client.edit_message(self.channel, msg.id(), InputMessage::new().text(text)).await,
             None => {
                 let msg = self.client.send_message(self.channel, InputMessage::new().text(text)).await.map_err(io::Error::other)?;
