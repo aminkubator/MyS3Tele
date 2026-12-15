@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::auth::KeyAuth;
+use crate::connections::{Added, Connections, valid_name};
 use crate::meta::Meta;
 use crate::s3::Gateway;
 
@@ -35,8 +36,10 @@ pub struct Console {
     // shortcut: sessions live in memory, so a restart logs everyone out; fine for a single admin.
     sessions: Mutex<HashMap<String, Instant>>,
     started: Instant,
-    backend: String,
+    /// The backend configured by environment variables, if any.
+    backend: Option<String>,
     db_path: String,
+    connections: Arc<Connections>,
 }
 
 type Resp = Response<Body>;
@@ -96,17 +99,13 @@ fn with_cookie(token: &str, max_age: u64) -> Resp {
     resp
 }
 
-/// Key names are shown in the console and logs: short, printable, no control chars.
-fn valid_name(name: &str) -> bool {
-    (1..=64).contains(&name.chars().count()) && !name.chars().any(char::is_control)
-}
-
 impl Console {
     pub fn new(
         gateway: Gateway,
         auth: Arc<KeyAuth>,
-        backend: String,
+        backend: Option<String>,
         db_path: String,
+        connections: Arc<Connections>,
     ) -> Self {
         let meta = Arc::clone(&gateway.meta);
         Self {
@@ -117,6 +116,7 @@ impl Console {
             started: Instant::now(),
             backend,
             db_path,
+            connections,
         }
     }
 
@@ -176,6 +176,19 @@ impl Console {
                 return with_cookie("", 0);
             }
             (&Method::GET, "/api/status") => self.status().await,
+            (&Method::GET, "/api/connection") => Ok(self.connection().await),
+            (&Method::GET, "/api/connections") => self.list_connections().await,
+            (&Method::POST, "/api/connections") => Ok(self.add_connection(req).await),
+            (&Method::POST, "/api/connections/login") => Ok(self.answer_login(req).await),
+            (&Method::GET, p) if p.starts_with("/api/connections/") => {
+                Ok(self.check_connection(&p["/api/connections/".len()..]).await)
+            }
+            (&Method::DELETE, p) if p.starts_with("/api/connections/") => {
+                Ok(self.delete_connection(&p["/api/connections/".len()..]).await)
+            }
+            (&Method::POST, "/api/key") => Ok(self.set_key(req).await),
+            (&Method::GET, "/api/buckets") => self.list_buckets().await,
+            (&Method::POST, "/api/buckets") => self.create_bucket(req).await,
             (&Method::GET, "/api/keys") => self.list_keys().await,
             (&Method::POST, "/api/keys") => self.create_key(req).await,
             (&Method::DELETE, p) if p.starts_with("/api/keys/") => {
@@ -275,6 +288,157 @@ impl Console {
         ))
     }
 
+    /// The environment-configured backend's live state. Separate from `/api/status`, which the
+    /// page also uses as a cheap login probe.
+    async fn connection(&self) -> Resp {
+        if self.backend.is_none() {
+            let detail = "none configured by environment variables (see Connections)";
+            return json_resp(StatusCode::OK, json!({ "checked": false, "detail": detail }));
+        }
+        let (ok, detail) = match self.connections.check(None).await {
+            Ok(detail) => (true, detail),
+            Err(e) => (false, e),
+        };
+        json_resp(
+            StatusCode::OK,
+            json!({ "checked": true, "ok": ok, "detail": detail }),
+        )
+    }
+
+    async fn list_connections(&self) -> crate::meta::Result<Resp> {
+        Ok(match self.connections.list().await {
+            Ok(list) => json_resp(
+                StatusCode::OK,
+                json!({
+                    "key": self.connections.key_source(),
+                    "default": self.backend,
+                    "connections": list,
+                }),
+            ),
+            Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        })
+    }
+
+    async fn check_connection(&self, id: &str) -> Resp {
+        let Ok(id) = id.parse() else {
+            return error(StatusCode::NOT_FOUND, "no such connection");
+        };
+        let (ok, detail) = match self.connections.check(Some(id)).await {
+            Ok(detail) => (true, detail),
+            Err(e) => (false, e),
+        };
+        json_resp(StatusCode::OK, json!({ "ok": ok, "detail": detail }))
+    }
+
+    async fn delete_connection(&self, id: &str) -> Resp {
+        let Ok(id) = id.parse() else {
+            return error(StatusCode::NOT_FOUND, "no such connection");
+        };
+        match self.connections.delete(id).await {
+            Ok(()) => json_resp(StatusCode::OK, json!({})),
+            Err(e) => error(StatusCode::CONFLICT, &e),
+        }
+    }
+
+    /// Adds a connection of `kind`; a Telegram phone sign-in answers 202 with the next step.
+    async fn add_connection(&self, req: Request<Body>) -> Resp {
+        let Some(body) = read_json(req).await else {
+            return error(StatusCode::BAD_REQUEST, "invalid JSON");
+        };
+        let field = |name: &str| body[name].as_str().unwrap_or_default();
+        let result = match field("kind") {
+            "local" => self.connections.add_local(field("name"), field("dir")).await.map(Added::Done),
+            "rclone" => {
+                let Some(params) = string_map(&body["params"]) else {
+                    return error(StatusCode::BAD_REQUEST, "params must be an object of strings");
+                };
+                let (name, kind, folder) = (field("name"), field("type"), field("folder"));
+                self.connections.add_rclone(name, kind, &params, folder).await.map(Added::Done)
+            }
+            "telegram" => {
+                let api_id = body["api_id"].as_str().and_then(|v| v.trim().parse().ok());
+                let channel = body["channel"].as_str().and_then(|v| v.trim().parse().ok());
+                let (Some(api_id), Some(channel)) = (api_id, channel) else {
+                    return error(StatusCode::BAD_REQUEST, "API ID and channel ID are numbers");
+                };
+                let (name, hash, login) = (field("name"), field("api_hash"), field("login"));
+                self.connections.add_telegram(name, api_id, hash.trim(), channel, login.trim()).await
+            }
+            _ => return error(StatusCode::BAD_REQUEST, "unknown connection kind"),
+        };
+        added(result)
+    }
+
+    async fn answer_login(&self, req: Request<Body>) -> Resp {
+        let Some(body) = read_json(req).await else {
+            return error(StatusCode::BAD_REQUEST, "invalid JSON");
+        };
+        let field = |name: &str| body[name].as_str().unwrap_or_default();
+        added(self.connections.answer(field("draft"), field("answer")).await)
+    }
+
+    /// Sets the encryption key: the given one, or a generated one that is returned once.
+    async fn set_key(&self, req: Request<Body>) -> Resp {
+        let Some(body) = read_json(req).await else {
+            return error(StatusCode::BAD_REQUEST, "invalid JSON");
+        };
+        match self.connections.set_key(body["key"].as_str()).await {
+            Ok(generated) => json_resp(StatusCode::OK, json!({ "generated": generated })),
+            Err(e) => error(StatusCode::BAD_REQUEST, &e),
+        }
+    }
+
+    async fn list_buckets(&self) -> crate::meta::Result<Resp> {
+        let names: HashMap<i64, String> = self
+            .meta
+            .connections()
+            .await?
+            .into_iter()
+            .map(|p| (p.id, p.name))
+            .collect();
+        let buckets: Vec<Value> = self
+            .meta
+            .list_buckets()
+            .await?
+            .into_iter()
+            .map(|(name, created, conn)| {
+                let connection = match conn {
+                    Some(id) => names.get(&id).cloned(),
+                    None => self.backend.clone(),
+                };
+                json!({ "name": name, "created": created, "connection": connection })
+            })
+            .collect();
+        Ok(json_resp(StatusCode::OK, Value::Array(buckets)))
+    }
+
+    /// Creates a bucket in a chosen connection (`null`: the environment-configured backend).
+    async fn create_bucket(&self, req: Request<Body>) -> crate::meta::Result<Resp> {
+        let body = read_json(req).await.unwrap_or_default();
+        let name = body["name"].as_str().unwrap_or_default();
+        if !s3s::path::check_bucket_name(name) {
+            return Ok(error(StatusCode::BAD_REQUEST, "invalid bucket name"));
+        }
+        let connection = match &body["connection"] {
+            Value::Null => None,
+            v => match v.as_i64() {
+                Some(id) if matches!(self.connections.stores().opened(id), Some(Ok(_))) => Some(id),
+                _ => {
+                    let why = "no such connection, or it is not working";
+                    return Ok(error(StatusCode::BAD_REQUEST, why));
+                }
+            },
+        };
+        if connection.is_none() && self.backend.is_none() {
+            return Ok(error(StatusCode::BAD_REQUEST, "choose a connection"));
+        }
+        Ok(if self.meta.create_bucket(name, connection).await? {
+            json_resp(StatusCode::CREATED, json!({}))
+        } else {
+            error(StatusCode::CONFLICT, "a bucket with that name exists")
+        })
+    }
+
     async fn list_keys(&self) -> crate::meta::Result<Resp> {
         let keys: Vec<Value> = self
             .meta
@@ -350,8 +514,29 @@ fn bucket_list(value: Option<&Value>) -> Option<Vec<String>> {
     Some(names)
 }
 
+fn added(result: Result<Added, String>) -> Resp {
+    match result {
+        Ok(Added::Done(id)) => json_resp(StatusCode::CREATED, json!({ "id": id })),
+        Ok(Added::Needs { draft, wants, hint }) => json_resp(
+            StatusCode::ACCEPTED,
+            json!({ "draft": draft, "wants": wants, "hint": hint }),
+        ),
+        Err(e) => error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+/// A JSON object whose values are all strings.
+fn string_map(value: &Value) -> Option<std::collections::BTreeMap<String, String>> {
+    let object = value.as_object()?;
+    object
+        .iter()
+        .map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+        .collect()
+}
+
+/// Bodies stay small; 16 KiB fits a cloud service-account JSON in connection options.
 async fn read_json(req: Request<Body>) -> Option<Value> {
-    let bytes = req.into_body().store_all_limited(4096).await.ok()?;
+    let bytes = req.into_body().store_all_limited(16 * 1024).await.ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -359,20 +544,48 @@ async fn read_json(req: Request<Body>) -> Option<Value> {
 mod tests {
     use super::*;
     use crate::store::local::LocalStore;
+    use crate::store::stores::Stores;
 
     const ROOT: (&str, &str) = ("root", "root-secret-123456");
 
     async fn console() -> Console {
         let meta = Arc::new(Meta::open(":memory:").await.unwrap());
         let dir = std::env::temp_dir().join(format!("mys3tele-console-{}", uuid::Uuid::new_v4()));
-        let store = Arc::new(LocalStore::new(dir).await.unwrap());
+        let store = Arc::new(LocalStore::new(dir.join("env")).await.unwrap());
+        let stores = Arc::new(Stores::new(Some(store)));
+        let connections = Arc::new(Connections::new(
+            Arc::clone(&meta),
+            Arc::clone(&stores),
+            dir.join("secrets"),
+            dir.join("key"),
+            None,
+        ));
         let gateway = Gateway {
             meta: Arc::clone(&meta),
-            store,
+            stores,
             free_delay: Duration::ZERO,
         };
         let auth = Arc::new(KeyAuth::new(ROOT.0.into(), ROOT.1.into(), meta).unwrap());
-        Console::new(gateway, auth, "local".into(), ":memory:".into())
+        let backend = Some("local".to_owned());
+        Console::new(gateway, auth, backend, ":memory:".into(), connections)
+    }
+
+    async fn session(c: &Console) -> String {
+        let set = login(c, ROOT.1).await.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        set.split(';').next().unwrap().to_owned()
+    }
+
+    async fn call(c: &Console, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+        let cookie = session(c).await;
+        let resp = c
+            .handle(req(method, path, Some(&cookie), &body.to_string()))
+            .await;
+        let status = resp.status();
+        let bytes = resp.into_body().store_all_limited(16 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
     fn req(method: Method, path: &str, cookie: Option<&str>, body: &str) -> Request<Body> {
@@ -394,7 +607,14 @@ mod tests {
     #[tokio::test]
     async fn admin_and_s3_need_a_root_session() {
         let c = console().await;
-        for path in ["/api/status", "/api/keys", "/s3/"] {
+        for path in [
+            "/api/status",
+            "/api/connection",
+            "/api/connections",
+            "/api/buckets",
+            "/api/keys",
+            "/s3/",
+        ] {
             assert_eq!(
                 c.handle(req(Method::GET, path, None, "")).await.status(),
                 StatusCode::UNAUTHORIZED,
@@ -427,6 +647,60 @@ mod tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn environment_backend_connection_is_reported() {
+        let c = console().await;
+        let (status, body) = call(&c, Method::GET, "/api/connection", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({ "checked": true, "ok": true, "detail": "local directory" })
+        );
+    }
+
+    #[tokio::test]
+    async fn buckets_go_to_the_chosen_connection() {
+        let c = console().await;
+        let dir = std::env::temp_dir().join(format!("mys3tele-conn-{}", uuid::Uuid::new_v4()));
+        let new = json!({ "kind": "local", "name": "disk 2", "dir": dir.to_str().unwrap() });
+        let (status, created) = call(&c, Method::POST, "/api/connections", new).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_i64().unwrap();
+
+        for (bucket, connection) in [("on-disk-2", json!(id)), ("on-env", Value::Null)] {
+            let body = json!({ "name": bucket, "connection": connection });
+            let (status, _) = call(&c, Method::POST, "/api/buckets", body).await;
+            assert_eq!(status, StatusCode::CREATED, "{bucket}");
+        }
+        c.connections.stores().set(50, Err("login expired".into()));
+        for bad in [
+            json!({ "name": "Bad_Name", "connection": null }),
+            json!({ "name": "fine-name", "connection": 999 }),
+            json!({ "name": "fine-name", "connection": 50 }),
+            json!({ "name": "on-env", "connection": null }),
+        ] {
+            let (status, _) = call(&c, Method::POST, "/api/buckets", bad.clone()).await;
+            assert!(status.is_client_error(), "{bad}");
+        }
+        let (_, buckets) = call(&c, Method::GET, "/api/buckets", Value::Null).await;
+        assert_eq!(
+            buckets,
+            json!([
+                { "name": "on-disk-2", "created": buckets[0]["created"], "connection": "disk 2" },
+                { "name": "on-env", "created": buckets[1]["created"], "connection": "local" },
+            ])
+        );
+
+        let path = format!("/api/connections/{id}");
+        let (status, checked) = call(&c, Method::GET, &path, Value::Null).await;
+        assert_eq!((status, checked["ok"].clone()), (StatusCode::OK, json!(true)));
+        let (status, _) = call(&c, Method::DELETE, &path, Value::Null).await;
+        assert_eq!(status, StatusCode::CONFLICT, "still used by a bucket");
+        let unknown = json!({ "kind": "ftp", "name": "x" });
+        let (status, _) = call(&c, Method::POST, "/api/connections", unknown).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

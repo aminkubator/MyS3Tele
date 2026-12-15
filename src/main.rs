@@ -3,6 +3,7 @@
 
 mod auth;
 mod backup;
+mod connections;
 mod console;
 mod meta;
 mod s3;
@@ -25,7 +26,9 @@ use tokio::net::TcpListener;
 use tracing::{error, info};
 
 use store::BlobStore;
+use store::crypt::{EncryptedStore, MasterKey};
 use store::local::LocalStore;
+use store::stores::Stores;
 use store::telegram::{self, MAX_SEGMENT, TelegramStore};
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -54,26 +57,43 @@ async fn main() -> Result<(), BoxError> {
     }
 }
 
+/// The master key from MYS3_ENCRYPTION_KEY, else from the key file the console writes.
+fn load_key() -> Result<Option<(String, &'static str)>, BoxError> {
+    if let Ok(key) = env::var("MYS3_ENCRYPTION_KEY") {
+        return Ok(Some((key, "environment")));
+    }
+    let file = var_or("MYS3_KEY_FILE", "mys3tele.key");
+    match std::fs::read_to_string(&file) {
+        Ok(key) => Ok(Some((key, "key file"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {file}: {e}").into()),
+    }
+}
+
 /// `restore [n]`: rebuilds MYS3_DB from the n-th newest backup in the store (default 0).
 async fn restore(session: PathBuf) -> Result<(), BoxError> {
     let index = env::args().nth(2).map_or(Ok(0), |n| n.parse()).map_err(|_| "backup number must be 0, 1, 2, ...")?;
-    let (store, _) = backend(&session).await?;
-    let key = env::var("MYS3_ENCRYPTION_KEY").ok();
+    let (store, _) = backend(&session).await?.ok_or("set MYS3_BACKEND (and its settings) to the backend that holds the backups")?;
+    let key = load_key()?;
     let store: Arc<dyn BlobStore> = match &key {
-        Some(key) => Arc::new(store::crypt::EncryptedStore::new(store, key)?),
+        Some((key, _)) => Arc::new(EncryptedStore::new(store, MasterKey::parse(key)?)),
         None => store,
     };
     let db_path = var_or("MYS3_DB", "mys3tele.db");
     backup::restore(&*store, &db_path, index).await.map_err(|e| match key {
-        None => format!("{e} (encrypted backups also need MYS3_ENCRYPTION_KEY)"),
+        None => format!("{e} (encrypted backups also need MYS3_ENCRYPTION_KEY or the key file)"),
         Some(_) => e,
     })?;
-    println!("Restored backup {index} to {db_path}. Start `serve` with the same MYS3_ENCRYPTION_KEY.");
+    println!("Restored backup {index} to {db_path}. Start `serve` with the same encryption key.");
     Ok(())
 }
 
-async fn backend(session: &Path) -> Result<(Arc<dyn BlobStore>, &'static str), BoxError> {
-    Ok(match var_or("MYS3_BACKEND", "telegram").as_str() {
+/// The backend configured by environment variables, if any. Without MYS3_BACKEND it is
+/// Telegram when MYS3_TG_CHANNEL is set (as before connections existed), else none.
+async fn backend(session: &Path) -> Result<Option<(Arc<dyn BlobStore>, &'static str)>, BoxError> {
+    let implied = if env::var("MYS3_TG_CHANNEL").is_ok() { "telegram" } else { "none" };
+    Ok(Some(match var_or("MYS3_BACKEND", implied).as_str() {
+        "none" => return Ok(None),
         "telegram" => (
             Arc::new(
                 TelegramStore::new(
@@ -88,36 +108,61 @@ async fn backend(session: &Path) -> Result<(Arc<dyn BlobStore>, &'static str), B
             "telegram",
         ),
         "local" => (Arc::new(LocalStore::new(var_or("MYS3_LOCAL_DIR", "data")).await?), "local"),
-        other => return Err(format!("unknown MYS3_BACKEND {other:?}; use `telegram` or `local`").into()),
-    })
+        other => return Err(format!("unknown MYS3_BACKEND {other:?}; use `telegram`, `local` or `none`").into()),
+    }))
 }
 
 async fn serve(session: PathBuf) -> Result<(), BoxError> {
-    let (store, backend) = backend(&session).await?;
     let db_path = var_or("MYS3_DB", "mys3tele.db");
     let meta = Arc::new(meta::Meta::open(&db_path).await?);
-    let key = env::var("MYS3_ENCRYPTION_KEY").ok();
-    let required = backend == "telegram" && var_or("MYS3_ENCRYPTION", "on") != "off";
-    let (store, encrypted) = store::crypt::configure(store, &meta, key.as_deref(), required).await?;
-    let backend = if encrypted { format!("{backend} (encrypted)") } else { backend.to_owned() };
+    let key = load_key()?;
+    let master = match &key {
+        Some((key, source)) => {
+            let master = MasterKey::parse(key)?;
+            master.bind(&meta).await?;
+            Some((master, *source))
+        }
+        None => None,
+    };
+    let (default, backend) = match backend(&session).await? {
+        Some((store, name)) => {
+            let required = name == "telegram" && var_or("MYS3_ENCRYPTION", "on") != "off";
+            let (store, encrypted) = store::crypt::configure(store, &meta, key.as_ref().map(|(k, _)| k.as_str()), required).await?;
+            (Some(store), Some(if encrypted { format!("{name} (encrypted)") } else { name.to_owned() }))
+        }
+        None => (None, None),
+    };
+    let stores = Arc::new(Stores::new(default));
+    let connections = Arc::new(connections::Connections::new(
+        Arc::clone(&meta),
+        Arc::clone(&stores),
+        PathBuf::from(var_or("MYS3_CONN_DIR", "connections")),
+        PathBuf::from(var_or("MYS3_KEY_FILE", "mys3tele.key")),
+        master,
+    ));
+    connections.open_all().await?;
     // No anonymous mode: every S3 request must be SigV4-signed with the root key or an app key.
     let auth = Arc::new(auth::KeyAuth::new(var("MYS3_ACCESS_KEY")?, var("MYS3_SECRET_KEY")?, Arc::clone(&meta))?);
     let free_delay = Duration::from_secs(parsed("MYS3_FREE_DELAY_SECS", "300")?);
     let backup_every = Duration::from_secs(parsed("MYS3_BACKUP_INTERVAL_SECS", "3600")?);
     if !backup_every.is_zero() {
-        let (meta, store, scratch) = (Arc::clone(&meta), Arc::clone(&store), format!("{db_path}.backup"));
+        let (meta, stores, scratch) = (Arc::clone(&meta), Arc::clone(&stores), format!("{db_path}.backup"));
         tokio::spawn(async move {
             loop {
-                match backup::run(&meta, &*store, &scratch).await {
-                    Ok(true) => info!("metadata DB backed up"),
-                    Ok(false) => {}
-                    Err(e) => error!("metadata DB backup failed: {e}"),
+                // Looked up each time: the first connection may be added while running.
+                match stores.backup_store() {
+                    None => {}
+                    Some(store) => match backup::run(&meta, &*store, &scratch).await {
+                        Ok(true) => info!("metadata DB backed up"),
+                        Ok(false) => {}
+                        Err(e) => error!("metadata DB backup failed: {e}"),
+                    },
                 }
                 tokio::time::sleep(backup_every).await;
             }
         });
     }
-    let gateway = s3::Gateway { meta, store, free_delay };
+    let gateway = s3::Gateway { meta, stores, free_delay };
 
     let janitor = gateway.clone();
     // Sweeps at least once a minute, sooner when freed blobs become due sooner.
@@ -130,7 +175,7 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
         }
     });
 
-    let console = Arc::new(console::Console::new(gateway.clone(), Arc::clone(&auth), backend, db_path));
+    let console = Arc::new(console::Console::new(gateway.clone(), Arc::clone(&auth), backend, db_path, connections));
     let service = {
         let mut b = S3ServiceBuilder::new(gateway);
         b.set_auth(auth::Shared(Arc::clone(&auth)));
@@ -144,6 +189,11 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
 
     let s3_listener = listen("MYS3_ADDR", "127.0.0.1:9000").await?;
     let console_listener = listen("MYS3_CONSOLE_ADDR", "127.0.0.1:9001").await?;
+    if !console_listener.local_addr()?.ip().is_loopback() {
+        // shortcut: no TLS; the console carries login codes and cloud credentials, so serve it on
+        // loopback or put it behind a TLS reverse proxy.
+        tracing::warn!("the console is reachable from the network over plain HTTP; put it behind TLS");
+    }
     info!("S3 gateway listening on http://{}", s3_listener.local_addr()?);
     info!("console listening on http://{}", console_listener.local_addr()?);
     tokio::select! {

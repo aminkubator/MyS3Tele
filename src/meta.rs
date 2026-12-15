@@ -54,6 +54,13 @@ CREATE TABLE IF NOT EXISTS key_buckets (
 );
 CREATE TABLE IF NOT EXISTS garbage (blob TEXT PRIMARY KEY, freed INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS connections (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    config TEXT NOT NULL,
+    created INTEGER NOT NULL
+);
 ";
 
 /// One stored blob and its length; an object is the concatenation of its pieces.
@@ -99,6 +106,16 @@ pub struct AccessKey {
     pub created: i64,
     /// Buckets this key may use; empty means every bucket.
     pub buckets: Vec<String>,
+}
+
+/// A storage backend added from the console. Blobs it holds have refs prefixed `@<id>:`.
+pub struct Profile {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    /// Kind-specific settings as JSON; never secrets (those stay in owner-only files).
+    pub config: String,
+    pub buckets: i64,
 }
 
 #[derive(Default)]
@@ -197,13 +214,55 @@ impl Meta {
     pub async fn open(path: &str) -> Result<Self> {
         let conn = libsql::Builder::new_local(path).build().await?.connect()?;
         conn.execute_batch(SCHEMA).await?;
+        // Added after the first release: NULL means the backend configured by environment variables.
+        if !exists(&conn, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('buckets') WHERE name = 'connection')", ()).await? {
+            conn.execute("ALTER TABLE buckets ADD COLUMN connection INTEGER REFERENCES connections(id)", ()).await?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
-    pub async fn create_bucket(&self, name: &str) -> Result<bool> {
+    /// `connection` is where the bucket's data goes: `None` is the environment-configured backend.
+    pub async fn create_bucket(&self, name: &str, connection: Option<i64>) -> Result<bool> {
         let conn = self.conn.lock().await;
-        let n = conn.execute("INSERT OR IGNORE INTO buckets VALUES (?1, ?2)", params![name, now()]).await?;
+        let sql = "INSERT OR IGNORE INTO buckets (name, created, connection) VALUES (?1, ?2, ?3)";
+        let n = conn.execute(sql, params![name, now(), connection]).await?;
         Ok(n == 1)
+    }
+
+    /// The connection a bucket stores its data in (`None`: the environment-configured backend).
+    pub async fn bucket_connection(&self, name: &str) -> Result<Option<i64>> {
+        let conn = self.conn.lock().await;
+        let row = conn.query("SELECT connection FROM buckets WHERE name = ?1", params![name]).await?.next().await?;
+        row.map_or(Ok(None), |r| r.get(0))
+    }
+
+    /// `None` when the name is taken.
+    pub async fn create_connection(&self, name: &str, kind: &str, config: &str) -> Result<Option<i64>> {
+        let conn = self.conn.lock().await;
+        let sql = "INSERT OR IGNORE INTO connections (name, kind, config, created) VALUES (?1, ?2, ?3, ?4)";
+        let n = conn.execute(sql, params![name, kind, config, now()]).await?;
+        Ok((n == 1).then(|| conn.last_insert_rowid()))
+    }
+
+    pub async fn connections(&self) -> Result<Vec<Profile>> {
+        let conn = self.conn.lock().await;
+        let sql = "SELECT c.id, c.name, c.kind, c.config, (SELECT COUNT(*) FROM buckets b WHERE b.connection = c.id) \
+                   FROM connections c ORDER BY c.id";
+        rows(&conn, sql, (), |r| Ok(Profile { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, config: r.get(3)?, buckets: r.get(4)? })).await
+    }
+
+    /// `Ok(false)` while a bucket uses the connection or it still holds blobs (copies across
+    /// buckets share blobs, and queued deletes still need it).
+    pub async fn delete_connection(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        let prefix = format!("@{id}:%");
+        let sql = "SELECT EXISTS(SELECT 1 FROM buckets WHERE connection = ?1) OR EXISTS(SELECT 1 FROM pieces WHERE blob LIKE ?2) \
+                   OR EXISTS(SELECT 1 FROM parts WHERE blob LIKE ?2) OR EXISTS(SELECT 1 FROM garbage WHERE blob LIKE ?2)";
+        if exists(&conn, sql, params![id, prefix]).await? {
+            return Ok(false);
+        }
+        conn.execute("DELETE FROM connections WHERE id = ?1", params![id]).await?;
+        Ok(true)
     }
 
     pub async fn bucket_exists(&self, name: &str) -> Result<bool> {
@@ -222,9 +281,10 @@ impl Meta {
         Ok(!busy)
     }
 
-    pub async fn list_buckets(&self) -> Result<Vec<(String, i64)>> {
+    /// `(name, created, connection)` in name order.
+    pub async fn list_buckets(&self) -> Result<Vec<(String, i64, Option<i64>)>> {
         let conn = self.conn.lock().await;
-        rows(&conn, "SELECT name, created FROM buckets ORDER BY name", (), |r| Ok((r.get(0)?, r.get(1)?))).await
+        rows(&conn, "SELECT name, created, connection FROM buckets ORDER BY name", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).await
     }
 
     pub async fn object(&self, bucket: &str, key: &str) -> Result<Option<ObjectMeta>> {
@@ -369,6 +429,14 @@ impl Meta {
     }
 
     /// Drops blobs from the queue once the backend has deleted them.
+    /// Restarts the delay of blobs a backend could not delete, which moves them behind the rest.
+    pub async fn postpone_garbage(&self, blobs: &[String]) -> Result<()> {
+        let conn = self.conn.lock().await;
+        let tx = conn.transaction().await?;
+        discard(&tx, blobs.to_vec()).await?;
+        tx.commit().await
+    }
+
     pub async fn forget_garbage(&self, blobs: &[String]) -> Result<()> {
         let conn = self.conn.lock().await;
         let tx = conn.transaction().await?;
@@ -521,7 +589,7 @@ mod tests {
 
     async fn db_with(keys: &[&str]) -> Meta {
         let meta = Meta::open(":memory:").await.unwrap();
-        assert!(meta.create_bucket("b").await.unwrap());
+        assert!(meta.create_bucket("b", None).await.unwrap());
         for (i, k) in keys.iter().enumerate() {
             meta.put_object("b", k, "e", None, &piece(&format!("blob{i}")), None).await.unwrap();
         }

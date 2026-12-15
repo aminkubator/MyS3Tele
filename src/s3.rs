@@ -1,4 +1,4 @@
-//! S3 operations on top of `Meta` (names, ETags, listings) and a `BlobStore` (bytes).
+//! S3 operations on top of `Meta` (names, ETags, listings) and `Stores` (bytes).
 //! Operations not implemented here answer `NotImplemented` (s3s default).
 
 use std::collections::HashMap;
@@ -14,7 +14,8 @@ use sync_wrapper::SyncStream;
 use tracing::warn;
 
 use crate::meta::{Meta, ObjectMeta, Piece};
-use crate::store::{BlobStore, plan_reads};
+use crate::store::plan_reads;
+use crate::store::stores::Stores;
 
 struct Page {
     max_keys: i32,
@@ -30,7 +31,7 @@ const UPLOAD_MAX_AGE_SECS: i64 = 7 * 24 * 3600;
 #[derive(Clone)]
 pub struct Gateway {
     pub meta: Arc<Meta>,
-    pub store: Arc<dyn BlobStore>,
+    pub stores: Arc<Stores>,
     /// How long freed blobs stay readable, so in-flight GETs and racing copies finish first.
     pub free_delay: Duration,
 }
@@ -121,18 +122,30 @@ impl Gateway {
                 Ok(due) => due,
                 Err(e) => return warn!("could not read the deletion queue: {e}"),
             };
-            if let Err(e) = self.store.delete(&due).await {
-                return warn!(blobs = due.len(), "could not delete unreferenced blobs, will retry: {e}");
-            }
-            if let Err(e) = self.meta.forget_garbage(&due).await {
+            let failed = match self.stores.delete(&due).await {
+                Ok(()) => Vec::new(),
+                Err((failed, e)) => {
+                    warn!(blobs = failed.len(), "could not delete unreferenced blobs, will retry: {e}");
+                    failed
+                }
+            };
+            let deleted: Vec<String> = due.into_iter().filter(|b| !failed.contains(b)).collect();
+            if let Err(e) = self.meta.forget_garbage(&deleted).await {
                 return warn!("could not update the deletion queue: {e}");
+            }
+            if !failed.is_empty() {
+                // To the back of the queue, so a backend that is down does not block the rest.
+                if let Err(e) = self.meta.postpone_garbage(&failed).await {
+                    warn!("could not update the deletion queue: {e}");
+                }
+                return; // next tick
             }
         }
     }
 
     /// Deletes a blob that was stored but never recorded, so nothing else can know its ref.
     async fn drop_unrecorded(&self, blob: String) {
-        if let Err(e) = self.store.delete(std::slice::from_ref(&blob)).await {
+        if let Err((_, e)) = self.stores.delete(std::slice::from_ref(&blob)).await {
             warn!(%blob, "could not delete unrecorded blob: {e}");
         }
     }
@@ -206,10 +219,11 @@ impl Gateway {
         Ok(Page { max_keys, contents, common_prefixes, next: listing.next })
     }
 
-    /// Streams the body into the store while hashing it, then checks every
-    /// digest the client sent. Returns the stored piece and its hex MD5.
+    /// Streams the body into the backend of `bucket`'s connection while hashing it, then checks
+    /// every digest the client sent. Returns the stored piece and its hex MD5.
     async fn ingest(
         &self,
+        bucket: &str,
         body: Option<StreamingBlob>,
         content_length: Option<i64>,
         mut integrity: Integrity,
@@ -244,7 +258,8 @@ impl Gateway {
             })
             .map_err(std::io::Error::other)
             .boxed();
-        let blob = self.store.put(data, size).await.map_err(|e| {
+        let conn = self.meta.bucket_connection(bucket).await.map_err(internal)?;
+        let blob = self.stores.put(conn, data, size).await.map_err(|e| {
             warn!("blob upload failed: {e}");
             s3_error!(InternalError, "storage backend write failed")
         })?;
@@ -278,7 +293,9 @@ impl Gateway {
 #[async_trait::async_trait]
 impl S3 for Gateway {
     async fn create_bucket(&self, req: S3Request<CreateBucketInput>) -> S3Result<S3Response<CreateBucketOutput>> {
-        if !self.meta.create_bucket(&req.input.bucket).await.map_err(internal)? {
+        // S3 clients cannot pick a connection: new buckets go to the default backend.
+        let conn = self.stores.fallback().ok_or_else(|| s3_error!(InvalidRequest, "no storage backend is configured; add a connection in the console"))?;
+        if !self.meta.create_bucket(&req.input.bucket, conn).await.map_err(internal)? {
             return Err(s3_error!(BucketAlreadyOwnedByYou));
         }
         Ok(S3Response::new(CreateBucketOutput::default()))
@@ -303,12 +320,12 @@ impl S3 for Gateway {
         if let Some(creds) = &req.credentials {
             let allowed = self.meta.key_buckets(&creds.access_key).await.map_err(internal)?;
             if !allowed.is_empty() {
-                buckets.retain(|(name, _)| allowed.contains(name));
+                buckets.retain(|(name, ..)| allowed.contains(name));
             }
         }
         let buckets = buckets
             .into_iter()
-            .map(|(name, created)| Bucket { name: Some(name), creation_date: Some(timestamp(created)), ..Default::default() })
+            .map(|(name, created, _)| Bucket { name: Some(name), creation_date: Some(timestamp(created)), ..Default::default() })
             .collect();
         Ok(S3Response::new(ListBucketsOutput { buckets: Some(buckets), ..Default::default() }))
     }
@@ -317,7 +334,7 @@ impl S3 for Gateway {
         let mut input = req.input;
         self.require_bucket(&input.bucket).await?;
         let integrity = integrity_of!(input);
-        let (piece, etag) = self.ingest(input.body.take(), input.content_length, integrity, req.trailing_headers).await?;
+        let (piece, etag) = self.ingest(&input.bucket, input.body.take(), input.content_length, integrity, req.trailing_headers).await?;
         let write = self.meta.put_object(
             &input.bucket,
             &input.key,
@@ -342,7 +359,7 @@ impl S3 for Gateway {
             }
         };
         let sizes: Vec<u64> = obj.pieces.iter().map(|p| p.size).collect();
-        let store = Arc::clone(&self.store);
+        let store = Arc::clone(&self.stores);
         let reads = plan_reads(&sizes, range.clone()).into_iter().map(move |(i, off, len)| (obj.pieces[i].blob.clone(), off, len));
         // Pieces are opened one after another, only when the previous one is drained.
         let body = stream::iter(reads)
@@ -475,7 +492,7 @@ impl S3 for Gateway {
             return Err(s3_error!(InvalidArgument, "part number must be 1..=10000"));
         }
         let integrity = integrity_of!(input);
-        let (piece, etag) = self.ingest(input.body.take(), input.content_length, integrity, req.trailing_headers).await?;
+        let (piece, etag) = self.ingest(&input.bucket, input.body.take(), input.content_length, integrity, req.trailing_headers).await?;
         self.commit(&piece, self.meta.put_part(&input.upload_id, input.part_number, &piece, &etag)).await?;
         Ok(S3Response::new(UploadPartOutput { e_tag: Some(ETag::Strong(etag)), ..Default::default() }))
     }

@@ -87,7 +87,7 @@ $("logout").addEventListener("click", async () => {
 
 /* ---------- navigation ---------- */
 
-const views = { browser: renderBrowser, keys: renderKeys, status: renderStatus };
+const views = { browser: renderBrowser, keys: renderKeys, connections: renderConnections, status: renderStatus };
 
 function show(view) {
   showError();
@@ -171,20 +171,21 @@ async function renderBrowser() {
 }
 
 async function listBuckets() {
-  const xml = await s3("GET", "/");
-  $("list-head").replaceChildren(el("tr", {}, el("th", { textContent: "Bucket" }), el("th", { textContent: "Created" }), el("th")));
-  const rows = [...xml.getElementsByTagName("Bucket")].map((b) => {
-    const name = text(b, "Name");
+  const [buckets] = await Promise.all([api("GET", "/api/buckets"), fillConnectionPicker()]);
+  $("list-head").replaceChildren(el("tr", {},
+    el("th", { textContent: "Bucket" }), el("th", { textContent: "Connection" }), el("th", { textContent: "Created" }), el("th")));
+  const rows = buckets.map(({ name, created, connection }) => {
     return el("tr", {},
       el("td", {}, link(name, () => open(name))),
-      el("td", { textContent: formatDate(text(b, "CreationDate")) }),
+      el("td", { textContent: connection ?? "(missing)" }),
+      el("td", { textContent: formatDate(created * 1000) }),
       el("td", { className: "num" }, dangerButton("Delete", async () => {
         if (!(await confirmByTyping(`Delete bucket "${name}"? It must be empty.`, name))) return;
         await s3("DELETE", `/${encodeURIComponent(name)}`);
         await listBuckets();
       })));
   });
-  $("list").replaceChildren(...orEmpty(rows, 3, "No buckets yet."));
+  $("list").replaceChildren(...orEmpty(rows, 4, "No buckets yet."));
 }
 
 async function listObjects(append) {
@@ -223,9 +224,10 @@ $("more").addEventListener("click", () => listObjects(true).catch(report));
 
 $("bucket-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const name = new FormData(e.target).get("name");
+  const form = new FormData(e.target);
+  const connection = form.get("connection");
   try {
-    await s3("PUT", `/${encodeURIComponent(name)}`);
+    await api("POST", "/api/buckets", { name: form.get("name"), connection: connection ? Number(connection) : null });
     e.target.reset();
     await listBuckets();
   } catch (err) { report(err); }
@@ -289,18 +291,203 @@ $("key-form").addEventListener("submit", async (e) => {
   } catch (err) { report(err); }
 });
 
+/* ---------- connections ---------- */
+
+/** Fills the bucket form's connection picker with the backends a new bucket can use. */
+async function fillConnectionPicker() {
+  const c = await api("GET", "/api/connections");
+  const options = c.connections.filter((x) => !x.error).map((x) => el("option", { value: String(x.id), textContent: x.name }));
+  if (c.default) options.unshift(el("option", { value: "", textContent: `${c.default} (environment)` }));
+  $("bucket-connection").replaceChildren(...options);
+  $("bucket-connection").disabled = !options.length;
+  if (!options.length) showError("Add a connection first (Connections page): buckets need somewhere to store data.");
+}
+
+// Field: [name, label, placeholder, flags] with flags "s" secret, "o" optional, "t" textarea.
+const CONNECTION_KINDS = {
+  telegram: {
+    fields: [["api_id", "API ID", "12345678"], ["api_hash", "API hash", "32 hex characters", "s"],
+      ["channel", "Channel ID", "-1001234567890"], ["login", "Bot token or phone number", "123456:ABC... or +62812...", "s"]],
+    hint: "API ID and hash: my.telegram.org > API development tools. Create a private channel and make the bot (or your account) an admin with Post, Edit and Delete messages rights. Channel ID: open the channel on web.telegram.org/a/ and copy the number after # in the address. A phone number gets a login code in the Telegram app next.",
+  },
+  drive: {
+    rclone: "drive", fixed: { scope: "drive" },
+    fields: [["token", "OAuth token (JSON)", "{\"access_token\":...}", "s"], ["folder", "Folder", "mys3tele", "o"]],
+    hint: 'On a computer with a browser and rclone installed, run: rclone authorize "drive" and paste the JSON it prints.',
+  },
+  s3: {
+    rclone: "s3",
+    fields: [["provider", "Provider", "AWS, Cloudflare, Minio, Wasabi or Other"], ["access_key_id", "Access key ID", ""],
+      ["secret_access_key", "Secret access key", "", "s"], ["region", "Region", "us-east-1", "o"],
+      ["endpoint", "Endpoint", "https://... (not needed for AWS)", "o"], ["folder", "Bucket and folder", "my-bucket/mys3tele"]],
+    hint: "Use a key limited to this one bucket. The bucket must already exist unless the key may create buckets.",
+  },
+  dropbox: {
+    rclone: "dropbox",
+    fields: [["token", "OAuth token (JSON)", "{\"access_token\":...}", "s"], ["folder", "Folder", "mys3tele", "o"]],
+    hint: 'On a computer with a browser and rclone installed, run: rclone authorize "dropbox" and paste the JSON it prints.',
+  },
+  other: {
+    fields: [["type", "rclone type", "onedrive, b2, sftp, webdav, ..."], ["params", "Options, one key=value per line", "", "to"],
+      ["folder", "Folder", "mys3tele", "o"]],
+    hint: "Any rclone backend (rclone.org/overview). Options are the ones `rclone config create` takes, e.g. user=..., host=...",
+  },
+  local: { fields: [["dir", "Directory on this server", "/srv/mys3tele"]], hint: "Stored unencrypted unless an encryption key is set." },
+};
+
+function renderConnectionFields() {
+  const kind = CONNECTION_KINDS[$("conn-kind").value];
+  $("conn-fields").replaceChildren(...kind.fields.map(([name, label, placeholder, flags = ""]) => {
+    const input = flags.includes("t")
+      ? el("textarea", { name, rows: 3, placeholder })
+      : el("input", { name, placeholder, type: flags.includes("s") ? "password" : "text", autocomplete: "off" });
+    input.required = !flags.includes("o");
+    return el("label", {}, `${label} `, input);
+  }));
+  $("conn-hint").textContent = kind.hint;
+}
+
+/** The POST body for the add-connection form. */
+function connectionRequest(form) {
+  const value = (name) => String(form.get(name) ?? "").trim();
+  const kindName = form.get("kind");
+  const kind = CONNECTION_KINDS[kindName];
+  if (kindName === "telegram") {
+    return { kind: "telegram", name: value("name"), api_id: value("api_id"), api_hash: value("api_hash"), channel: value("channel"), login: value("login") };
+  }
+  if (kindName === "local") return { kind: "local", name: value("name"), dir: value("dir") };
+  const params = { ...kind.fixed };
+  for (const [name] of kind.fields) {
+    if (!["folder", "type", "params"].includes(name) && value(name)) params[name] = value(name);
+  }
+  for (const line of value("params").split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const at = line.indexOf("=");
+    if (at < 1) throw new Error(`Option line "${line}" is not key=value.`);
+    params[line.slice(0, at).trim()] = line.slice(at + 1).trim();
+  }
+  return { kind: "rclone", name: value("name"), type: kind.rclone ?? value("type"), folder: value("folder"), params };
+}
+
+let loginDraft = null;
+
+/** Shows the next Telegram sign-in question, or finishes when the connection was added. */
+async function connectionAdded(result) {
+  if (!result.draft) {
+    loginDraft = null;
+    $("login-step").hidden = true;
+    $("conn-form").reset();
+    renderConnectionFields();
+    return renderConnections();
+  }
+  loginDraft = result.draft;
+  $("login-question").textContent = result.wants === "code"
+    ? "Login code (sent to your Telegram app):"
+    : `2FA password${result.hint ? ` (hint: ${result.hint})` : ""}:`;
+  $("login-answer").type = result.wants === "code" ? "text" : "password";
+  $("login-answer").value = "";
+  $("login-step").hidden = false;
+  $("login-answer").focus();
+}
+
+function renderKeyCard(source) {
+  const card = $("key-card");
+  if (source) {
+    card.replaceChildren(el("strong", { textContent: `Encryption key: set (${source}).` }),
+      el("p", { textContent: "Keep a copy somewhere safe, e.g. a password manager. Without it, data in your connections cannot be read." }));
+    return;
+  }
+  const keyInput = el("input", { name: "key", placeholder: "paste an existing key (base64)", type: "password", autocomplete: "off" });
+  const generate = el("button", { type: "button", textContent: "Generate a new key" });
+  generate.addEventListener("click", () => setKey(null).catch(report));
+  const form = el("form", { className: "tools" }, keyInput, el("button", { textContent: "Use this key" }));
+  form.addEventListener("submit", (e) => { e.preventDefault(); setKey(keyInput.value).catch(report); });
+  card.replaceChildren(el("strong", { textContent: "No encryption key yet." }),
+    el("p", { textContent: "Telegram and cloud connections need one: data is encrypted with it before it leaves this server." }),
+    el("div", { className: "tools" }, generate), form);
+}
+
+async function setKey(key) {
+  showError();
+  const { generated } = await api("POST", "/api/key", key ? { key } : {});
+  await renderConnections();
+  if (generated) {
+    $("key-card").append(el("div", { className: "card" },
+      el("strong", { textContent: "Copy this key now and keep it safe: it is shown only once." }),
+      el("dl", {}, el("dt", { textContent: "Key" }), el("dd", { textContent: generated }))));
+  }
+}
+
+async function renderConnections() {
+  const c = await api("GET", "/api/connections");
+  renderKeyCard(c.key);
+  const status = (pending, error) => {
+    const cell = el("td", { textContent: error ? `✗ ${error}` : "Checking…", className: error ? "bad" : "" });
+    if (!error) {
+      pending.then((r) => {
+        cell.textContent = r.ok ? `✓ ${r.detail}` : `✗ ${r.detail}`;
+        cell.className = r.ok ? "ok" : "bad";
+      }).catch((err) => { cell.textContent = `✗ ${err.message}`; cell.className = "bad"; });
+    }
+    return cell;
+  };
+  const rows = c.connections.map((x) => el("tr", {},
+    el("td", { textContent: x.name }), el("td", { className: "nowrap", textContent: x.kind }), el("td", { textContent: x.detail }),
+    el("td", { className: "num", textContent: String(x.buckets) }),
+    status(x.error ? null : api("GET", `/api/connections/${x.id}`), x.error),
+    el("td", { className: "num" }, dangerButton("Delete", async () => {
+      const message = `Delete connection "${x.name}"? Its credentials are removed from this server.`;
+      if (!(await confirmByTyping(message, x.name))) return;
+      await api("DELETE", `/api/connections/${x.id}`);
+      await renderConnections();
+    }))));
+  if (c.default) {
+    rows.unshift(el("tr", {}, el("td", { textContent: "(environment)" }), el("td", { textContent: c.default }),
+      el("td", { textContent: "set by environment variables" }), el("td"), status(api("GET", "/api/connection"), null), el("td")));
+  }
+  $("connections").replaceChildren(...orEmpty(rows, 6, "No connections yet. Add one below."));
+}
+
+$("conn-kind").addEventListener("change", renderConnectionFields);
+renderConnectionFields();
+
+$("conn-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  showError();
+  const button = e.submitter;
+  button.disabled = true; // adding checks the connection, which can take a while
+  try {
+    await connectionAdded(await api("POST", "/api/connections", connectionRequest(new FormData(e.target))));
+  } catch (err) { report(err); } finally { button.disabled = false; }
+});
+
+$("login-step").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  showError();
+  try {
+    await connectionAdded(await api("POST", "/api/connections/login", { draft: loginDraft, answer: $("login-answer").value }));
+  } catch (err) { report(err); }
+});
+
 /* ---------- status ---------- */
 
 async function renderStatus() {
   const s = await api("GET", "/api/status");
   const h = Math.floor(s.uptime_secs / 3600), m = Math.floor((s.uptime_secs % 3600) / 60);
   const rows = [
-    ["Version", s.version], ["Backend", s.backend], ["Uptime", `${h}h ${m}m`],
+    ["Version", s.version], ["Backend", s.backend ?? "none (buckets use Connections)"], ["Uptime", `${h}h ${m}m`],
     ["Buckets", s.buckets], ["Objects", s.objects], ["Stored in backend", formatBytes(s.bytes)],
     ["Unfinished multipart uploads", s.multipart_uploads], ["App access keys", s.access_keys],
     ["Metadata DB size", formatBytes(s.db_bytes)],
   ];
-  $("status").replaceChildren(...rows.flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: String(v) })]));
+  const connection = el("dd", { textContent: "Checking…" });
+  $("status").replaceChildren(el("dt", { textContent: "Environment backend" }), connection,
+    ...rows.flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: String(v) })]));
+  const c = await api("GET", "/api/connection");
+  if (!c.checked) connection.textContent = c.detail;
+  else {
+    connection.textContent = `${c.ok ? "✓ Connected" : "✗ Not connected"}: ${c.detail}`;
+    connection.className = c.ok ? "ok" : "bad";
+  }
 }
 
 /* ---------- boot ---------- */

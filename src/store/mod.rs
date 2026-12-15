@@ -3,6 +3,8 @@
 
 pub mod crypt;
 pub mod local;
+pub mod rclone;
+pub mod stores;
 pub mod telegram;
 
 use std::io;
@@ -28,6 +30,11 @@ pub trait BlobStore: Send + Sync {
     /// backups). `None` until first set.
     async fn pointer(&self) -> io::Result<Option<String>>;
     async fn set_pointer(&self, text: &str) -> io::Result<()>;
+    /// A live check of the backend's connection for the console, describing what it reached.
+    /// `None` when there is nothing to check (e.g. a local directory).
+    async fn connection(&self) -> Option<io::Result<String>> {
+        None
+    }
 }
 
 /// Maps the byte range `want` of a concatenation of pieces with the given sizes

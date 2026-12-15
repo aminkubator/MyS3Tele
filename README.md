@@ -43,14 +43,16 @@ Untuk development tanpa Telegram: `MYS3_BACKEND=local MYS3_LOCAL_DIR=./data ... 
 | `MYS3_ADDR` | `127.0.0.1:9000` | Alamat listen S3. Untuk akses remote, pasang di belakang reverse proxy TLS. |
 | `MYS3_CONSOLE_ADDR` | `127.0.0.1:9001` | Alamat web console. Jangan diekspos ke internet; akses lewat SSH tunnel atau reverse proxy TLS. |
 | `MYS3_DB` | `mys3tele.db` | Metadata DB. **Backup rutin**: tanpa file ini data di Telegram tidak bisa dibaca. |
-| `MYS3_BACKEND` | `telegram` | `telegram` atau `local` |
+| `MYS3_BACKEND` | `telegram` bila `MYS3_TG_CHANNEL` diisi, selain itu `none` | Backend dari environment: `telegram`, `local`, atau `none` (semua bucket memakai koneksi dari console) |
 | `MYS3_LOCAL_DIR` | `data` | Direktori blob untuk backend `local` |
 | `TG_API_ID` / `TG_API_HASH` | | `TG_API_HASH` hanya dibutuhkan saat `login` |
 | `MYS3_TG_SESSION` | `telegram.session` | **Rahasia**: akses penuh ke akun Telegram (file dibuat 0600) |
 | `MYS3_TG_CHANNEL` | | ID channel format Bot API (`-100…`). Bot harus admin channel dengan izin *Post*, *Edit* (untuk pin pesan backup) dan *Delete messages*; akun user cukup anggota. |
 | `MYS3_TG_SEGMENT_BYTES` | 2 097 152 000 | Ukuran maksimum per pesan (batas akun non-Premium) |
 | `MYS3_TG_CONCURRENCY` | `2` | Jumlah transfer Telegram paralel, masing-masing untuk upload dan download (untuk menghindari FloodWait) |
-| `MYS3_ENCRYPTION_KEY` | | Master key enkripsi at-rest (32 byte, base64). **Wajib untuk backend telegram.** Opsional untuk `local`. |
+| `MYS3_ENCRYPTION_KEY` | | Master key enkripsi at-rest (32 byte, base64). **Wajib untuk backend telegram.** Opsional untuk `local`. Bila kosong, dibaca dari `MYS3_KEY_FILE`. |
+| `MYS3_KEY_FILE` | `mys3tele.key` | File master key yang dibuat dari console (0600). **Rahasia; simpan salinannya di password manager.** |
+| `MYS3_CONN_DIR` | `connections` | **Rahasia**: session Telegram dan `rclone.conf` milik koneksi console (file 0600) |
 | `MYS3_ENCRYPTION` | `on` | `off` = izinkan backend telegram tanpa enkripsi (tidak disarankan) |
 | `MYS3_BACKUP_INTERVAL_SECS` | `3600` | Interval backup metadata DB ke backend; `0` = mati |
 | `MYS3_FREE_DELAY_SECS` | `300` | Jeda sebelum blob yang tidak dipakai dihapus, supaya download yang sedang berjalan dan copy yang bersamaan tetap aman. Antrian hapusnya disimpan di DB, jadi restart tidak meninggalkan blob yatim |
@@ -98,10 +100,31 @@ Buka `http://127.0.0.1:9001` dan login dengan root key. Menu:
   ListBuckets hanya menampilkan bucket miliknya, dan CopyObject dari bucket lain ditolak. Batasan dipilih saat key dibuat; untuk mengubahnya, buat key baru lalu cabut yang lama.
   Secret tidak disimpan: nilainya `HMAC-SHA256(MYS3_SECRET_KEY, access key)`, jadi DB yang bocor tidak membocorkan secret.
   Akibatnya, **mengganti `MYS3_SECRET_KEY` mengganti semua secret app key**.
-- **Status**: backend, jumlah bucket/objek, total ukuran, multipart yang belum selesai, ukuran DB.
+- **Connections**: tempat data bucket disimpan; lihat bagian berikut.
+- **Status**: backend, status koneksinya, jumlah bucket/objek, total ukuran, multipart yang belum selesai, ukuran DB.
 
 Keamanan: session cookie `HttpOnly; SameSite=Strict` (12 jam, hilang saat restart), header anti-CSRF wajib untuk semua perubahan,
 CSP ketat, dan objek yang di-download lewat console dikirim dengan `Content-Security-Policy: sandbox` + `attachment` sehingga file HTML yang tersimpan tidak bisa menjalankan script di console.
+
+## Koneksi (Telegram, Google Drive, S3, Dropbox, rclone)
+
+Selain backend dari environment, koneksi bisa ditambahkan dari menu **Connections** di console.
+Setiap bucket memilih koneksinya saat dibuat dan tetap di sana. Bucket yang dibuat lewat S3 API memakai backend environment, atau koneksi tertua bila tidak ada.
+
+1. **Encryption key**: buat (atau tempel) master key sekali. Key disimpan di `MYS3_KEY_FILE` dengan izin 0600 dan
+   ditampilkan sekali; **simpan salinannya**. Koneksi pihak ketiga ditolak sebelum key ada, karena semua data dienkripsi di server ini sebelum dikirim.
+   Bila `MYS3_ENCRYPTION_KEY` sudah diset, key itu yang dipakai.
+2. **Telegram**: API ID dan hash (https://my.telegram.org), ID channel, lalu bot token (langsung aktif) atau nomor HP
+   (console lalu meminta kode login dan, bila ada, password 2FA).
+3. **Google Drive, Dropbox, S3, dan backend [rclone](https://rclone.org/overview/) lain**: butuh program `rclone` di server.
+   Untuk Drive/Dropbox, jalankan `rclone authorize "drive"` (atau `"dropbox"`) di komputer yang punya browser, lalu tempel JSON token-nya.
+   Untuk S3, pakai key yang dibatasi ke satu bucket.
+
+Koneksi dicek saat ditambahkan; yang gagal tidak disimpan. Koneksi hanya bisa dihapus bila tidak ada lagi bucket dan data di dalamnya.
+
+Rahasia koneksi tidak disimpan di DB: session Telegram ada di `MYS3_CONN_DIR` (0600), dan `rclone.conf` dienkripsi dengan password
+yang diturunkan dari master key. Backup DB berisi profil koneksi tanpa rahasianya. **Backup `MYS3_CONN_DIR` bersama key**;
+`mys3tele restore` hanya membaca dari backend environment.
 
 ## Konfigurasi klien (wajib path-style)
 
@@ -112,7 +135,8 @@ CSP ketat, dan objek yang di-download lewat console dikirim dengan `Content-Secu
 
 ## Menambah backend
 
-Implementasikan `store::BlobStore` (`put`, `get` dengan offset/len, `delete`), lalu daftarkan di `main.rs`.
+Implementasikan `store::BlobStore` (`put`, `get` dengan offset/len, `delete`), lalu daftarkan di `main.rs` (backend environment)
+atau `Connections::open` di `connections.rs` (koneksi console). Kebanyakan layanan cloud sudah tercakup lewat rclone.
 
 ## Test
 

@@ -110,7 +110,7 @@ pub async fn restore(store: &dyn BlobStore, db_path: &str, index: usize) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::crypt::EncryptedStore;
+    use crate::store::crypt::{EncryptedStore, MasterKey};
     use crate::store::local::LocalStore;
     use std::sync::Arc;
 
@@ -123,7 +123,7 @@ mod tests {
         async fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("mys3tele-backup-{}", uuid::Uuid::new_v4()));
             let inner: Arc<dyn BlobStore> = Arc::new(LocalStore::new(dir.join("blobs")).await.unwrap());
-            let store = Arc::new(EncryptedStore::new(inner, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=").unwrap());
+            let store = Arc::new(EncryptedStore::new(inner, MasterKey::parse("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=").unwrap()));
             Self { dir, store }
         }
 
@@ -142,11 +142,11 @@ mod tests {
         let meta = Meta::open(&env.path("live.db")).await.unwrap();
         let scratch = env.path("scratch");
 
-        meta.create_bucket("first").await.unwrap();
+        meta.create_bucket("first", None).await.unwrap();
         assert!(run(&meta, &*env.store, &scratch).await.unwrap());
         // Each call stands for a fresh process: nothing is remembered between them.
         assert!(!run(&meta, &*env.store, &scratch).await.unwrap(), "unchanged DB is skipped");
-        meta.create_bucket("second").await.unwrap();
+        meta.create_bucket("second", None).await.unwrap();
         assert!(run(&meta, &*env.store, &scratch).await.unwrap());
 
         for (index, want) in [(0, 2), (1, 1)] {
@@ -162,7 +162,7 @@ mod tests {
         let env = Env::new().await;
         let meta = Meta::open(&env.path("live.db")).await.unwrap();
         for i in 0..KEEP + 2 {
-            meta.create_bucket(&format!("bucket-{i}")).await.unwrap();
+            meta.create_bucket(&format!("bucket-{i}"), None).await.unwrap();
             run(&meta, &*env.store, &env.path("scratch")).await.unwrap();
         }
         let listed = parse_pointer(&env.store.pointer().await.unwrap().unwrap()).unwrap();

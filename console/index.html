@@ -23,6 +23,7 @@
     <div class="brand">MyS3Tele</div>
     <button data-view="browser">Browser</button>
     <button data-view="keys">Access Keys</button>
+    <button data-view="connections">Connections</button>
     <button data-view="status">Status</button>
     <button id="logout" class="logout">Log out</button>
   </nav>
@@ -32,7 +33,7 @@
     <section id="view-browser" hidden>
       <h2 id="crumbs"></h2>
       <div id="bucket-tools" class="tools">
-        <form id="bucket-form"><input name="name" placeholder="new-bucket-name" required pattern="[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]"><button>Create bucket</button></form>
+        <form id="bucket-form"><input name="name" placeholder="new-bucket-name" required pattern="[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]"><select name="connection" id="bucket-connection" aria-label="Store in connection"></select><button>Create bucket</button></form>
       </div>
       <div id="object-tools" class="tools" hidden>
         <label class="button">Upload files <input id="upload" type="file" multiple class="visually-hidden"></label>
@@ -52,6 +53,34 @@
         <dl><dt>Access key</dt><dd id="new-access"></dd><dt>Secret key</dt><dd id="new-secret"></dd></dl>
       </div>
       <table><thead><tr><th>Name</th><th>Access key</th><th>Buckets</th><th>Created</th><th></th></tr></thead><tbody id="keys"></tbody></table>
+    </section>
+
+    <section id="view-connections" hidden>
+      <h2>Connections</h2>
+      <p>Where bucket data is stored. A bucket keeps the connection chosen when it was created. Data is encrypted on this server before it reaches any connection.</p>
+      <div id="key-card" class="card"></div>
+      <table><thead><tr><th>Name</th><th>Type</th><th>Where</th><th class="num">Buckets</th><th>Status</th><th></th></tr></thead><tbody id="connections"></tbody></table>
+      <h3>Add a connection</h3>
+      <form id="conn-form" class="card stack">
+        <label>Type
+          <select name="kind" id="conn-kind">
+            <option value="telegram">Telegram channel</option>
+            <option value="drive">Google Drive</option>
+            <option value="s3">S3-compatible (AWS, Cloudflare R2, MinIO, Wasabi, ...)</option>
+            <option value="dropbox">Dropbox</option>
+            <option value="other">Other rclone remote (OneDrive, B2, SFTP, WebDAV, ...)</option>
+            <option value="local">Folder on this server</option>
+          </select>
+        </label>
+        <label>Name <input name="name" maxlength="64" required placeholder="e.g. telegram-main"></label>
+        <div id="conn-fields" class="stack"></div>
+        <p class="hint" id="conn-hint"></p>
+        <button>Add connection</button>
+      </form>
+      <form id="login-step" class="card stack" hidden>
+        <label><span id="login-question"></span> <input name="answer" id="login-answer" required autocomplete="one-time-code"></label>
+        <button>Continue</button>
+      </form>
     </section>
 
     <section id="view-status" hidden>

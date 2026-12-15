@@ -32,10 +32,48 @@ const CHECK_DOMAIN: &[u8] = b"mys3tele/key-check/v1";
 /// Settings row holding a fingerprint of the master key the DB's blobs were sealed with.
 const KEY_CHECK: &str = "encryption_key_check";
 
+/// The 32-byte master key every blob key (and other derived secret) comes from.
+// shortcut: the master key stays in plain process memory (no zeroize/mlock); fine unless the host itself is hostile.
+#[derive(Clone)]
+pub struct MasterKey([u8; 32]);
+
+impl MasterKey {
+    /// `b64`: 32 random bytes, base64 (e.g. `openssl rand -base64 32`).
+    pub fn parse(b64: &str) -> Result<Self, String> {
+        let key = base64_simd::STANDARD.decode_to_vec(b64.trim()).map_err(|_| "the encryption key is not base64")?;
+        Ok(Self(key.try_into().map_err(|_| "the encryption key must decode to exactly 32 bytes")?))
+    }
+
+    fn mac(&self, domain: &[u8], data: &[u8]) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256>>::new_from_slice(&self.0).expect("HMAC takes any key length");
+        mac.update(domain);
+        mac.update(data);
+        mac.finalize().into_bytes().into()
+    }
+
+    /// A secret for another purpose (e.g. a config file password), independent of blob keys.
+    pub fn derive(&self, domain: &[u8]) -> String {
+        hex(&self.mac(domain, b""))
+    }
+
+    /// Identifies the master key without revealing it.
+    fn key_check(&self) -> String {
+        self.derive(CHECK_DOMAIN)
+    }
+
+    /// Refuses a key other than the one this DB's blobs were sealed with; remembers the first one.
+    pub async fn bind(&self, meta: &Meta) -> Result<(), String> {
+        match meta.setting(KEY_CHECK).await.map_err(|e| e.to_string())? {
+            Some(check) if check != self.key_check() => Err("the encryption key differs from the key this metadata DB was written with".into()),
+            Some(_) => Ok(()),
+            None => meta.set_setting(KEY_CHECK, &self.key_check()).await.map_err(|e| e.to_string()),
+        }
+    }
+}
+
 pub struct EncryptedStore {
     inner: Arc<dyn BlobStore>,
-    // shortcut: the master key stays in plain process memory (no zeroize/mlock); fine unless the host itself is hostile.
-    master: [u8; 32],
+    master: MasterKey,
 }
 
 fn chunks(size: u64) -> u64 {
@@ -79,27 +117,12 @@ fn parse(rest: &str) -> io::Result<([u8; 32], u64, &str)> {
 }
 
 impl EncryptedStore {
-    /// `master_b64`: 32 random bytes, base64 (e.g. `openssl rand -base64 32`).
-    pub fn new(inner: Arc<dyn BlobStore>, master_b64: &str) -> Result<Self, String> {
-        let key = base64_simd::STANDARD.decode_to_vec(master_b64.trim()).map_err(|_| "MYS3_ENCRYPTION_KEY is not base64")?;
-        let master = key.try_into().map_err(|_| "MYS3_ENCRYPTION_KEY must decode to exactly 32 bytes")?;
-        Ok(Self { inner, master })
-    }
-
-    fn mac(&self, domain: &[u8], data: &[u8]) -> [u8; 32] {
-        let mut mac = <Hmac<Sha256>>::new_from_slice(&self.master).expect("HMAC takes any key length");
-        mac.update(domain);
-        mac.update(data);
-        mac.finalize().into_bytes().into()
+    pub fn new(inner: Arc<dyn BlobStore>, master: MasterKey) -> Self {
+        Self { inner, master }
     }
 
     fn cipher(&self, salt: &[u8; 32]) -> ChaCha20Poly1305 {
-        ChaCha20Poly1305::new(&self.mac(KEY_DOMAIN, salt).into())
-    }
-
-    /// Identifies the master key without revealing it.
-    fn key_check(&self) -> String {
-        hex(&self.mac(CHECK_DOMAIN, b""))
+        ChaCha20Poly1305::new(&self.master.mac(KEY_DOMAIN, salt).into())
     }
 }
 
@@ -112,23 +135,16 @@ pub async fn configure(
     key: Option<&str>,
     required: bool,
 ) -> Result<(Arc<dyn BlobStore>, bool), String> {
-    let stored = meta.setting(KEY_CHECK).await.map_err(|e| e.to_string())?;
     let Some(key) = key else {
-        return match (stored, required) {
-            (Some(_), _) => Err("this metadata DB holds encrypted blobs: set MYS3_ENCRYPTION_KEY".into()),
-            (None, true) => Err("the telegram backend needs MYS3_ENCRYPTION_KEY (or MYS3_ENCRYPTION=off to store plaintext)".into()),
+        return match (meta.setting(KEY_CHECK).await.map_err(|e| e.to_string())?, required) {
+            (Some(_), _) => Err("this metadata DB holds encrypted blobs: set MYS3_ENCRYPTION_KEY or the key file".into()),
+            (None, true) => Err("the telegram backend needs an encryption key (or MYS3_ENCRYPTION=off to store plaintext)".into()),
             (None, false) => Ok((store, false)),
         };
     };
-    let enc = EncryptedStore::new(store, key)?;
-    match stored {
-        Some(check) if check != enc.key_check() => {
-            return Err("MYS3_ENCRYPTION_KEY differs from the key this metadata DB was written with".into());
-        }
-        Some(_) => {}
-        None => meta.set_setting(KEY_CHECK, &enc.key_check()).await.map_err(|e| e.to_string())?,
-    }
-    Ok((Arc::new(enc), true))
+    let master = MasterKey::parse(key)?;
+    master.bind(meta).await?;
+    Ok((Arc::new(EncryptedStore::new(store, master)), true))
 }
 
 #[async_trait::async_trait]
@@ -196,6 +212,10 @@ impl BlobStore for EncryptedStore {
         self.inner.delete(&inner).await
     }
 
+    async fn connection(&self) -> Option<io::Result<String>> {
+        self.inner.connection().await
+    }
+
     /// The pointer only names blobs (salts and sizes are not secret), so it stays plaintext.
     async fn pointer(&self) -> io::Result<Option<String>> {
         self.inner.pointer().await
@@ -233,7 +253,7 @@ mod tests {
     #[tokio::test]
     async fn round_trips_and_ranges_across_chunks() {
         let (inner, dir) = local().await;
-        let store = EncryptedStore::new(inner, KEY).unwrap();
+        let store = EncryptedStore::new(inner, MasterKey::parse(KEY).unwrap());
         let c = CHUNK as usize;
         for size in [0, 1, c - 1, c, c + 1, 3 * c + 5] {
             let data: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
@@ -256,11 +276,11 @@ mod tests {
     #[tokio::test]
     async fn tampering_wrong_key_and_bad_lengths_fail() {
         let (inner, dir) = local().await;
-        let store = EncryptedStore::new(Arc::clone(&inner), KEY).unwrap();
+        let store = EncryptedStore::new(Arc::clone(&inner), MasterKey::parse(KEY).unwrap());
         let data = vec![42u8; 2 * CHUNK as usize];
         let blob = store.put(body(&data, 4096), data.len() as u64).await.unwrap();
 
-        let other = EncryptedStore::new(Arc::clone(&inner), OTHER).unwrap();
+        let other = EncryptedStore::new(Arc::clone(&inner), MasterKey::parse(OTHER).unwrap());
         assert!(read(&other, &blob, 0, 10).await.is_err());
 
         let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
@@ -281,7 +301,7 @@ mod tests {
     async fn plaintext_refs_pass_through_and_delete_unwraps() {
         let (inner, dir) = local().await;
         let plain = inner.put(body(b"old", 3), 3).await.unwrap();
-        let store = EncryptedStore::new(Arc::clone(&inner), KEY).unwrap();
+        let store = EncryptedStore::new(Arc::clone(&inner), MasterKey::parse(KEY).unwrap());
         assert_eq!(read(&store, &plain, 0, 3).await.unwrap(), b"old");
         let sealed = store.put(body(b"new", 3), 3).await.unwrap();
         store.delete(&[plain, sealed]).await.unwrap();

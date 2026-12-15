@@ -13,6 +13,7 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 use grammers_client::media::Media;
 use grammers_client::message::InputMessage;
+use grammers_client::client::{LoginToken, PasswordToken};
 use grammers_client::{Client, SenderPool, SignInError};
 use grammers_session::Session;
 use grammers_session::storages::SqliteSession;
@@ -191,6 +192,17 @@ impl BlobStore for TelegramStore {
         self.delete_messages(&ids).await
     }
 
+    async fn connection(&self) -> Option<io::Result<String>> {
+        let check = async {
+            let me = self.client.get_me().await.map_err(io::Error::other)?;
+            let channel = self.client.resolve_peer(self.channel).await.map_err(io::Error::other)?;
+            let who = me.username().map_or_else(|| me.full_name(), |u| format!("@{u}"));
+            let kind = if me.is_bot() { "bot" } else { "user" };
+            Ok(format!("{kind} {who}, channel \"{}\"", channel.name().unwrap_or("?")))
+        };
+        Some(check.await)
+    }
+
     /// The channel's pinned message, if it is ours (the user may pin other things).
     async fn pointer(&self) -> io::Result<Option<String>> {
         let pinned = self.client.get_pinned_message(self.channel).await.map_err(io::Error::other)?;
@@ -249,39 +261,106 @@ async fn read_segment(
     .boxed())
 }
 
+/// A sign-in that still needs the login code Telegram sent, or the account's 2FA password.
+pub struct Login {
+    client: Client,
+    /// Always `Some` between calls; taken while `answer` runs.
+    step: Option<Step>,
+}
+
+enum Step {
+    Code(LoginToken),
+    Password(PasswordToken),
+}
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        self.client.disconnect();
+    }
+}
+
+impl Login {
+    /// Signs `session_path` in with a bot token, or starts a phone sign-in. `Ok(None)` means
+    /// signed in (a bot, or a session that already was).
+    pub async fn start(session_path: &Path, api_id: i32, api_hash: &str, phone_or_bot_token: &str) -> Result<Option<Self>, BoxError> {
+        let (client, _) = connect(session_path, api_id).await?;
+        let signed_in = async {
+            if client.is_authorized().await? {
+                return Ok(None);
+            }
+            if is_bot_token(phone_or_bot_token) {
+                client.bot_sign_in(phone_or_bot_token, api_hash).await?;
+                return Ok(None);
+            }
+            Ok::<_, BoxError>(Some(client.request_login_code(phone_or_bot_token, api_hash).await?))
+        };
+        match signed_in.await {
+            Ok(Some(token)) => Ok(Some(Self { client, step: Some(Step::Code(token)) })),
+            other => {
+                client.disconnect();
+                other.map(|_| None)
+            }
+        }
+    }
+
+    /// What `answer` expects next: `"code"` or `"password"` (with the account's hint, if any).
+    pub fn wants(&self) -> (&'static str, Option<String>) {
+        match self.step.as_ref().expect("login step") {
+            Step::Code(_) => ("code", None),
+            Step::Password(token) => ("password", token.hint().map(str::to_owned)),
+        }
+    }
+
+    /// Answers what `wants` asked. `Ok(None)`: signed in. `Err((Some(login), _))`: a wrong code
+    /// or password, so the same step can be tried again.
+    pub async fn answer(mut self, answer: &str) -> Result<Option<Self>, (Option<Self>, String)> {
+        let result = match self.step.take().expect("login step") {
+            Step::Code(token) => match self.client.sign_in(&token, answer.trim()).await {
+                Err(SignInError::PasswordRequired(password)) => {
+                    self.step = Some(Step::Password(password));
+                    return Ok(Some(self));
+                }
+                Err(SignInError::InvalidCode) => {
+                    self.step = Some(Step::Code(token));
+                    return Err((Some(self), "wrong login code".into()));
+                }
+                other => other,
+            },
+            Step::Password(token) => match self.client.check_password(token, answer).await {
+                Err(SignInError::InvalidPassword(token)) => {
+                    self.step = Some(Step::Password(token));
+                    return Err((Some(self), "wrong 2FA password".into()));
+                }
+                other => other,
+            },
+        };
+        result.map(|_| None).map_err(|e| (None, e.to_string()))
+    }
+}
+
 /// Interactive one-time login that stores the MTProto session on disk.
 pub async fn login(session_path: &Path, api_id: i32, api_hash: &str) -> Result<(), BoxError> {
-    let (client, _) = connect(session_path, api_id).await?;
-    if client.is_authorized().await? {
-        let me = client.get_me().await?;
-        println!(
-            "Already logged in as {} (@{}). Delete {} to switch account.",
-            me.first_name().unwrap_or("?"),
-            me.username().unwrap_or("?"),
-            session_path.display()
-        );
-        return Ok(());
-    }
     // Read from a prompt, not argv or env, so the bot token stays out of shell history.
     // shortcut: the bot token and 2FA password are echoed on the terminal; use a no-echo prompt if this runs on shared screens.
-    let phone = prompt("Phone number (international format) or bot token: ")?;
-    if is_bot_token(&phone) {
-        let bot = client.bot_sign_in(&phone, api_hash).await?;
-        println!("Logged in as bot @{}. Session saved to {}", bot.username().unwrap_or("?"), session_path.display());
-        return Ok(());
+    let first = prompt("Phone number (international format) or bot token: ")?;
+    let mut pending = Login::start(session_path, api_id, api_hash, &first).await?;
+    while let Some(login) = pending {
+        let (wants, hint) = login.wants();
+        let answer = prompt(&format!("{}{}: ", if wants == "code" { "Login code" } else { "2FA password" },
+            hint.map(|h| format!(" (hint: {h})")).unwrap_or_default()))?;
+        pending = match login.answer(&answer).await {
+            Ok(next) => next,
+            Err((Some(retry), e)) => {
+                eprintln!("{e}, try again");
+                Some(retry)
+            }
+            Err((None, e)) => return Err(e.into()),
+        };
     }
-    let token = client.request_login_code(&phone, api_hash).await?;
-    let code = prompt("Login code: ")?;
-    match client.sign_in(&token, &code).await {
-        Err(SignInError::PasswordRequired(password_token)) => {
-            let password = prompt("2FA password: ")?;
-            client.check_password(password_token, password.trim()).await?;
-        }
-        other => {
-            other?;
-        }
-    }
-    println!("Logged in. Session saved to {}", session_path.display());
+    let (client, _) = connect(session_path, api_id).await?;
+    let me = client.get_me().await?;
+    client.disconnect();
+    println!("Logged in as {} (@{}). Session saved to {}", me.full_name(), me.username().unwrap_or("?"), session_path.display());
     Ok(())
 }
 
