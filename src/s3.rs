@@ -110,24 +110,31 @@ macro_rules! integrity_of {
 }
 
 impl Gateway {
-    /// Deletes blobs after `free_delay`, keeping any that something references again by then.
-    fn free(&self, blobs: Vec<String>) {
-        if blobs.is_empty() {
-            return;
-        }
-        let gw = self.clone();
-        // shortcut: pending deletes live in memory, so a restart or a failed delete leaves orphan blobs;
-        // move them into a DB garbage table + sweeper if orphans show up in the logs.
-        tokio::spawn(async move {
-            tokio::time::sleep(gw.free_delay).await;
-            let result = match gw.meta.unreferenced(blobs.clone()).await {
-                Ok(still_free) => gw.store.delete(&still_free).await,
-                Err(e) => Err(std::io::Error::other(e)),
+    /// Deletes blobs queued for deletion at least `free_delay` ago (so in-flight GETs and racing
+    /// copies finish first). The queue lives in the DB, so a restart or a failed delete only
+    /// postpones the delete to the next sweep.
+    pub async fn collect_garbage(&self) {
+        let cutoff = crate::meta::now() - self.free_delay.as_secs() as i64;
+        loop {
+            let due = match self.meta.due_garbage(cutoff, 100).await {
+                Ok(due) if due.is_empty() => return,
+                Ok(due) => due,
+                Err(e) => return warn!("could not read the deletion queue: {e}"),
             };
-            if let Err(e) = result {
-                warn!(?blobs, "could not delete unreferenced blobs: {e}");
+            if let Err(e) = self.store.delete(&due).await {
+                return warn!(blobs = due.len(), "could not delete unreferenced blobs, will retry: {e}");
             }
-        });
+            if let Err(e) = self.meta.forget_garbage(&due).await {
+                return warn!("could not update the deletion queue: {e}");
+            }
+        }
+    }
+
+    /// Deletes a blob that was stored but never recorded, so nothing else can know its ref.
+    async fn drop_unrecorded(&self, blob: String) {
+        if let Err(e) = self.store.delete(std::slice::from_ref(&blob)).await {
+            warn!(%blob, "could not delete unrecorded blob: {e}");
+        }
     }
 
     /// Aborts multipart uploads older than `UPLOAD_MAX_AGE_SECS` (clients that crashed mid-upload).
@@ -138,19 +145,18 @@ impl Gateway {
             Err(e) => return warn!("could not list stale uploads: {e}"),
         };
         for id in stale {
-            match self.meta.abort_upload(&id).await {
-                Ok(free) => self.free(free),
-                Err(e) => warn!(%id, "could not expire upload: {e}"),
+            if let Err(e) = self.meta.abort_upload(&id).await {
+                warn!(%id, "could not expire upload: {e}");
             }
         }
     }
 
-    /// Records a freshly stored piece in the DB; if that fails, the piece is freed instead of leaking.
+    /// Records a freshly stored piece in the DB; if that fails, the piece is deleted instead of leaking.
     async fn commit<T>(&self, piece: &Piece, write: impl Future<Output = crate::meta::Result<T>>) -> S3Result<T> {
         match write.await {
             Ok(v) => Ok(v),
             Err(e) => {
-                self.free(vec![piece.blob.clone()]);
+                self.drop_unrecorded(piece.blob.clone()).await;
                 Err(internal(e))
             }
         }
@@ -262,7 +268,7 @@ impl Gateway {
             .zip(checksum_fields(&mut actual))
             .all(|((_, want, _), (_, got, _))| want.is_none() || *want == *got);
         if !(md5_ok && sums_ok) {
-            self.free(vec![blob]);
+            self.drop_unrecorded(blob).await;
             return Err(s3_error!(BadDigest));
         }
         Ok((Piece { blob, size }, hex(md5)))
@@ -320,8 +326,7 @@ impl S3 for Gateway {
             std::slice::from_ref(&piece),
             None,
         );
-        let free = self.commit(&piece, write).await?;
-        self.free(free);
+        self.commit(&piece, write).await?;
         Ok(S3Response::new(PutObjectOutput { e_tag: Some(ETag::Strong(etag)), ..Default::default() }))
     }
 
@@ -372,8 +377,7 @@ impl S3 for Gateway {
 
     async fn delete_object(&self, req: S3Request<DeleteObjectInput>) -> S3Result<S3Response<DeleteObjectOutput>> {
         self.require_bucket(&req.input.bucket).await?;
-        let free = self.meta.delete_objects(&req.input.bucket, &[&req.input.key]).await.map_err(internal)?;
-        self.free(free);
+        self.meta.delete_objects(&req.input.bucket, &[&req.input.key]).await.map_err(internal)?;
         Ok(S3Response::new(DeleteObjectOutput::default()))
     }
 
@@ -381,8 +385,7 @@ impl S3 for Gateway {
         let input = req.input;
         self.require_bucket(&input.bucket).await?;
         let keys: Vec<&str> = input.delete.objects.iter().map(|o| o.key.as_str()).collect();
-        let free = self.meta.delete_objects(&input.bucket, &keys).await.map_err(internal)?;
-        self.free(free);
+        self.meta.delete_objects(&input.bucket, &keys).await.map_err(internal)?;
         let quiet = input.delete.quiet.unwrap_or(false);
         let deleted = input.delete.objects.into_iter().map(|o| DeletedObject { key: Some(o.key), ..Default::default() }).collect();
         Ok(S3Response::new(DeleteObjectsOutput { deleted: (!quiet).then_some(deleted), ..Default::default() }))
@@ -398,12 +401,10 @@ impl S3 for Gateway {
         let src = self.object(src_bucket, src_key).await?;
         let replace = input.metadata_directive.as_ref().is_some_and(|d| d.as_str() == MetadataDirective::REPLACE);
         let content_type = if replace { input.content_type } else { src.content_type };
-        let free = self
-            .meta
+        self.meta
             .put_object(&input.bucket, &input.key, &src.etag, content_type.as_deref(), &src.pieces, None)
             .await
             .map_err(internal)?;
-        self.free(free);
         let result = CopyObjectResult {
             e_tag: Some(ETag::Strong(src.etag)),
             last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
@@ -475,8 +476,7 @@ impl S3 for Gateway {
         }
         let integrity = integrity_of!(input);
         let (piece, etag) = self.ingest(input.body.take(), input.content_length, integrity, req.trailing_headers).await?;
-        let free = self.commit(&piece, self.meta.put_part(&input.upload_id, input.part_number, &piece, &etag)).await?;
-        self.free(free);
+        self.commit(&piece, self.meta.put_part(&input.upload_id, input.part_number, &piece, &etag)).await?;
         Ok(S3Response::new(UploadPartOutput { e_tag: Some(ETag::Strong(etag)), ..Default::default() }))
     }
 
@@ -523,12 +523,10 @@ impl S3 for Gateway {
             etags.push(have.etag.as_str());
         }
         let etag = multipart_etag(&etags).ok_or_else(|| internal("stored part ETag is not an MD5"))?;
-        let free = self
-            .meta
+        self.meta
             .put_object(&bucket, &key, &etag, content_type.as_deref(), &pieces, Some(&input.upload_id))
             .await
             .map_err(internal)?;
-        self.free(free);
         Ok(S3Response::new(CompleteMultipartUploadOutput {
             bucket: Some(bucket),
             key: Some(key),
@@ -543,8 +541,7 @@ impl S3 for Gateway {
     ) -> S3Result<S3Response<AbortMultipartUploadOutput>> {
         let input = req.input;
         self.upload(&input.upload_id, &input.bucket, &input.key).await?;
-        let free = self.meta.abort_upload(&input.upload_id).await.map_err(internal)?;
-        self.free(free);
+        self.meta.abort_upload(&input.upload_id).await.map_err(internal)?;
         Ok(S3Response::new(AbortMultipartUploadOutput::default()))
     }
 }

@@ -53,9 +53,9 @@ Untuk development tanpa Telegram: `MYS3_BACKEND=local MYS3_LOCAL_DIR=./data ... 
 | `MYS3_ENCRYPTION_KEY` | | Master key enkripsi at-rest (32 byte, base64). **Wajib untuk backend telegram.** Opsional untuk `local`. |
 | `MYS3_ENCRYPTION` | `on` | `off` = izinkan backend telegram tanpa enkripsi (tidak disarankan) |
 | `MYS3_BACKUP_INTERVAL_SECS` | `3600` | Interval backup metadata DB ke backend; `0` = mati |
-| `MYS3_FREE_DELAY_SECS` | `300` | Jeda sebelum blob yang tidak dipakai dihapus, supaya download yang sedang berjalan dan copy yang bersamaan tetap aman |
+| `MYS3_FREE_DELAY_SECS` | `300` | Jeda sebelum blob yang tidak dipakai dihapus, supaya download yang sedang berjalan dan copy yang bersamaan tetap aman. Antrian hapusnya disimpan di DB, jadi restart tidak meninggalkan blob yatim |
 
-Multipart upload yang tidak selesai lebih dari 7 hari dibatalkan otomatis (dicek setiap jam).
+Multipart upload yang tidak selesai lebih dari 7 hari dibatalkan otomatis (dicek setiap menit).
 
 ## Enkripsi at-rest
 

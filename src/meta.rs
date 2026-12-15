@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS key_buckets (
     bucket TEXT NOT NULL,
     PRIMARY KEY (access_key, bucket)
 );
+CREATE TABLE IF NOT EXISTS garbage (blob TEXT PRIMARY KEY, freed INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
@@ -168,6 +169,15 @@ async fn unreferenced(conn: &Connection, mut blobs: Vec<String>) -> Result<Vec<S
     Ok(free)
 }
 
+/// Queues the given blobs that nothing references any more for deletion. Called inside the
+/// transaction that dropped the references, so a crash can never lose track of them.
+async fn discard(conn: &Connection, blobs: Vec<String>) -> Result<()> {
+    for blob in unreferenced(conn, blobs).await? {
+        conn.execute("INSERT OR REPLACE INTO garbage VALUES (?1, ?2)", params![blob.as_str(), now()]).await?;
+    }
+    Ok(())
+}
+
 /// Deletes an object row and returns the blobs it pointed at.
 async fn remove_object(conn: &Connection, bucket: &str, key: &str) -> Result<Vec<String>> {
     let sql = "SELECT p.blob FROM pieces p JOIN objects o ON o.id = p.object_id WHERE o.bucket = ?1 AND o.key = ?2";
@@ -235,7 +245,7 @@ impl Meta {
 
     /// Makes `key` point at `pieces`, replacing any previous version. When
     /// `upload_id` is given, that multipart upload is consumed in the same
-    /// transaction. Returns blobs nothing references any more.
+    /// transaction. Freed blobs go to the deletion queue.
     pub async fn put_object(
         &self,
         bucket: &str,
@@ -244,7 +254,7 @@ impl Meta {
         content_type: Option<&str>,
         pieces: &[Piece],
         upload_id: Option<&str>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<()> {
         let conn = self.conn.lock().await;
         let tx = conn.transaction().await?;
         let mut maybe_free = remove_object(&tx, bucket, key).await?;
@@ -262,23 +272,20 @@ impl Meta {
         if let Some(upload_id) = upload_id {
             maybe_free.extend(remove_upload(&tx, upload_id).await?);
         }
-        let free = unreferenced(&tx, maybe_free).await?;
-        tx.commit().await?;
-        Ok(free)
+        discard(&tx, maybe_free).await?;
+        tx.commit().await
     }
 
     /// Deletes the keys (missing ones are fine) in one transaction.
-    /// Returns blobs nothing references any more.
-    pub async fn delete_objects(&self, bucket: &str, keys: &[&str]) -> Result<Vec<String>> {
+    pub async fn delete_objects(&self, bucket: &str, keys: &[&str]) -> Result<()> {
         let conn = self.conn.lock().await;
         let tx = conn.transaction().await?;
         let mut maybe_free = Vec::new();
         for key in keys {
             maybe_free.extend(remove_object(&tx, bucket, key).await?);
         }
-        let free = unreferenced(&tx, maybe_free).await?;
-        tx.commit().await?;
-        Ok(free)
+        discard(&tx, maybe_free).await?;
+        tx.commit().await
     }
 
     /// One page of keys under `prefix`, in key order, resuming after `after`
@@ -347,11 +354,28 @@ impl Meta {
         }
     }
 
-    /// Of the given blobs, those nothing references now. Called again right before
-    /// deleting, because a copy may have started using a blob after it was freed.
-    pub async fn unreferenced(&self, blobs: Vec<String>) -> Result<Vec<String>> {
+    /// Up to `limit` queued blobs freed at or before `cutoff` that are still unreferenced.
+    /// Queued blobs something references again (a racing copy) leave the queue.
+    pub async fn due_garbage(&self, cutoff: i64, limit: u32) -> Result<Vec<String>> {
         let conn = self.conn.lock().await;
-        unreferenced(&conn, blobs).await
+        let tx = conn.transaction().await?;
+        let due = rows(&tx, "SELECT blob FROM garbage WHERE freed <= ?1 ORDER BY freed LIMIT ?2", params![cutoff, limit], |r| r.get(0)).await?;
+        let free = unreferenced(&tx, due.clone()).await?;
+        for blob in due.iter().filter(|b| !free.contains(b)) {
+            tx.execute("DELETE FROM garbage WHERE blob = ?1", params![blob.as_str()]).await?;
+        }
+        tx.commit().await?;
+        Ok(free)
+    }
+
+    /// Drops blobs from the queue once the backend has deleted them.
+    pub async fn forget_garbage(&self, blobs: &[String]) -> Result<()> {
+        let conn = self.conn.lock().await;
+        let tx = conn.transaction().await?;
+        for blob in blobs {
+            tx.execute("DELETE FROM garbage WHERE blob = ?1", params![blob.as_str()]).await?;
+        }
+        tx.commit().await
     }
 
     /// IDs of multipart uploads started before `cutoff` (unix seconds).
@@ -375,8 +399,8 @@ impl Meta {
         Ok(rows(&conn, sql, params![id, bucket, key], |r| r.get(0)).await?.pop())
     }
 
-    /// Records a part (replacing a re-sent one). Returns blobs nothing references any more.
-    pub async fn put_part(&self, upload_id: &str, number: i32, piece: &Piece, etag: &str) -> Result<Vec<String>> {
+    /// Records a part (replacing a re-sent one). Freed blobs go to the deletion queue.
+    pub async fn put_part(&self, upload_id: &str, number: i32, piece: &Piece, etag: &str) -> Result<()> {
         let conn = self.conn.lock().await;
         let tx = conn.transaction().await?;
         let sql = "SELECT blob FROM parts WHERE upload_id = ?1 AND number = ?2";
@@ -386,9 +410,8 @@ impl Meta {
             params![upload_id, number, piece.blob.as_str(), size_of(piece.size)?, etag],
         )
         .await?;
-        let free = unreferenced(&tx, old).await?;
-        tx.commit().await?;
-        Ok(free)
+        discard(&tx, old).await?;
+        tx.commit().await
     }
 
     pub async fn parts(&self, upload_id: &str) -> Result<Vec<Part>> {
@@ -478,14 +501,13 @@ impl Meta {
         Ok(Stats { buckets: row.get(0)?, objects: row.get(1)?, bytes: row.get(2)?, uploads: row.get(3)?, access_keys: row.get(4)? })
     }
 
-    /// Drops a multipart upload. Returns blobs nothing references any more.
-    pub async fn abort_upload(&self, upload_id: &str) -> Result<Vec<String>> {
+    /// Drops a multipart upload. Freed blobs go to the deletion queue.
+    pub async fn abort_upload(&self, upload_id: &str) -> Result<()> {
         let conn = self.conn.lock().await;
         let tx = conn.transaction().await?;
         let blobs = remove_upload(&tx, upload_id).await?;
-        let free = unreferenced(&tx, blobs).await?;
-        tx.commit().await?;
-        Ok(free)
+        discard(&tx, blobs).await?;
+        tx.commit().await
     }
 }
 
@@ -504,6 +526,13 @@ mod tests {
             meta.put_object("b", k, "e", None, &piece(&format!("blob{i}")), None).await.unwrap();
         }
         meta
+    }
+
+    /// Everything queued for deletion (and still unreferenced), sorted.
+    async fn garbage(meta: &Meta) -> Vec<String> {
+        let mut due = meta.due_garbage(i64::MAX, 1000).await.unwrap();
+        due.sort();
+        due
     }
 
     fn keys(l: &Listing) -> Vec<&str> {
@@ -583,22 +612,49 @@ mod tests {
         let meta = db_with(&[]).await;
         meta.put_object("b", "k1", "e", None, &piece("shared"), None).await.unwrap();
         meta.put_object("b", "k2", "e", None, &piece("shared"), None).await.unwrap(); // copy shares blob
-        assert!(meta.delete_objects("b", &["k1"]).await.unwrap().is_empty());
-        assert_eq!(meta.put_object("b", "k2", "e", None, &piece("new"), None).await.unwrap(), ["shared"]);
+        meta.delete_objects("b", &["k1"]).await.unwrap();
+        assert!(garbage(&meta).await.is_empty());
+        meta.put_object("b", "k2", "e", None, &piece("new"), None).await.unwrap();
+        assert_eq!(garbage(&meta).await, ["shared"]);
         assert!(!meta.delete_bucket("b").await.unwrap());
-        assert_eq!(meta.delete_objects("b", &["k2", "missing"]).await.unwrap(), ["new"]);
+        meta.delete_objects("b", &["k2", "missing"]).await.unwrap();
+        assert_eq!(garbage(&meta).await, ["new", "shared"]);
         assert!(meta.delete_bucket("b").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn garbage_waits_for_its_delay_and_leaves_once_deleted() {
+        let meta = db_with(&["k"]).await;
+        meta.delete_objects("b", &["k"]).await.unwrap();
+        assert!(meta.due_garbage(now() - 60, 100).await.unwrap().is_empty(), "too fresh");
+        let due = meta.due_garbage(now(), 100).await.unwrap();
+        assert_eq!(due, ["blob0"]);
+        meta.forget_garbage(&due).await.unwrap();
+        assert!(garbage(&meta).await.is_empty());
     }
 
     #[tokio::test]
     async fn freed_blob_reused_by_copy_is_kept() {
         let meta = db_with(&[]).await;
         meta.put_object("b", "src", "e", None, &piece("x"), None).await.unwrap();
-        let free = meta.delete_objects("b", &["src"]).await.unwrap();
-        assert_eq!(free, ["x"]);
+        meta.delete_objects("b", &["src"]).await.unwrap();
         // A copy that read the source just before the delete now points at "x".
         meta.put_object("b", "dst", "e", None, &piece("x"), None).await.unwrap();
-        assert!(meta.unreferenced(free).await.unwrap().is_empty());
+        assert!(garbage(&meta).await.is_empty(), "referenced again, so it leaves the queue");
+        meta.delete_objects("b", &["dst"]).await.unwrap();
+        assert_eq!(garbage(&meta).await, ["x"], "and is queued again when freed again");
+    }
+
+    #[tokio::test]
+    async fn freeing_again_restarts_the_delay() {
+        let meta = db_with(&[]).await;
+        meta.put_object("b", "src", "e", None, &piece("x"), None).await.unwrap();
+        meta.delete_objects("b", &["src"]).await.unwrap();
+        // Freed long ago, then reused by a copy before any sweep looked at it.
+        meta.conn.lock().await.execute("UPDATE garbage SET freed = 0", ()).await.unwrap();
+        meta.put_object("b", "dst", "e", None, &piece("x"), None).await.unwrap();
+        meta.delete_objects("b", &["dst"]).await.unwrap();
+        assert!(meta.due_garbage(now() - 60, 100).await.unwrap().is_empty(), "the copy's readers get the full delay");
     }
 
     #[tokio::test]
@@ -618,10 +674,11 @@ mod tests {
         for (n, blob) in [(1, "p1"), (2, "p2"), (3, "p3")] {
             meta.put_part(&id, n, &piece(blob)[0], "e").await.unwrap();
         }
-        assert_eq!(meta.put_part(&id, 2, &piece("p2b")[0], "e").await.unwrap(), ["p2"]);
+        meta.put_part(&id, 2, &piece("p2b")[0], "e").await.unwrap();
+        assert_eq!(garbage(&meta).await, ["p2"]);
         let used: Vec<Piece> = meta.parts(&id).await.unwrap().into_iter().filter(|p| p.number != 3).map(|p| p.piece).collect();
-        let free = meta.put_object("b", "big", "e-2", None, &used, Some(&id)).await.unwrap();
-        assert_eq!(free, ["p3"]);
+        meta.put_object("b", "big", "e-2", None, &used, Some(&id)).await.unwrap();
+        assert_eq!(garbage(&meta).await, ["p2", "p3"]);
         assert!(meta.upload(&id, "b", "big").await.unwrap().is_none());
         let obj = meta.object("b", "big").await.unwrap().unwrap();
         assert_eq!((obj.size, obj.pieces.len()), (2, 2));

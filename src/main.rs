@@ -120,10 +120,13 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
     let gateway = s3::Gateway { meta, store, free_delay };
 
     let janitor = gateway.clone();
+    // Sweeps at least once a minute, sooner when freed blobs become due sooner.
+    let tick = free_delay.clamp(Duration::from_secs(1), Duration::from_secs(60));
     tokio::spawn(async move {
         loop {
             janitor.expire_uploads().await;
-            tokio::time::sleep(Duration::from_secs(3600)).await;
+            janitor.collect_garbage().await;
+            tokio::time::sleep(tick).await;
         }
     });
 
@@ -139,8 +142,8 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
         async move { Ok::<_, std::convert::Infallible>(console.handle(req.map(Body::from)).await) }
     });
 
-    let s3_listener = TcpListener::bind(var_or("MYS3_ADDR", "127.0.0.1:9000")).await?;
-    let console_listener = TcpListener::bind(var_or("MYS3_CONSOLE_ADDR", "127.0.0.1:9001")).await?;
+    let s3_listener = listen("MYS3_ADDR", "127.0.0.1:9000").await?;
+    let console_listener = listen("MYS3_CONSOLE_ADDR", "127.0.0.1:9001").await?;
     info!("S3 gateway listening on http://{}", s3_listener.local_addr()?);
     info!("console listening on http://{}", console_listener.local_addr()?);
     tokio::select! {
@@ -150,6 +153,12 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
     }
     info!("shutting down");
     Ok(())
+}
+
+/// Binds the address in env var `name`, naming it in the error (e.g. a port already in use).
+async fn listen(name: &str, default: &str) -> Result<TcpListener, BoxError> {
+    let addr = var_or(name, default);
+    TcpListener::bind(&addr).await.map_err(|e| format!("cannot listen on {addr} ({name}): {e}").into())
 }
 
 async fn accept_loop<S>(listener: TcpListener, service: S)
