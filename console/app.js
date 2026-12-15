@@ -125,13 +125,14 @@ function shortCode() {
   return [...bytes.slice(1, 1 + length)].map((b) => CODE_CHARS[b % CODE_CHARS.length]).join("");
 }
 
-/** Resolves true only if the user typed the name (or its short code) and pressed Delete. */
-function confirmByTyping(message, name) {
+/** Resolves true only if the user typed the name (or its short code) and pressed the action button. */
+function confirmByTyping(message, name, action = "Delete") {
   // Long, empty or hard-to-type names (spaces, emoji, invisible characters) get a short code instead.
   const phrase = /^[\x21-\x7E]{1,24}$/.test(name) ? name : shortCode();
   const dialog = $("confirm"), input = $("confirm-input"), ok = $("confirm-ok");
   $("confirm-text").textContent = message;
   $("confirm-phrase").textContent = phrase;
+  ok.textContent = action;
   input.value = "";
   ok.disabled = true;
   input.oninput = () => { ok.disabled = input.value !== phrase; };
@@ -266,7 +267,8 @@ async function renderKeys() {
     el("td", { textContent: k.buckets.length ? k.buckets.join(", ") : "All buckets" }),
     el("td", { textContent: formatDate(k.created * 1000) }),
     el("td", { className: "num" }, dangerButton("Revoke", async () => {
-      if (!confirm(`Revoke "${k.name}"? Apps using ${k.access_key} stop working immediately.`)) return;
+      const message = `Revoke "${k.name}"? Apps using ${k.access_key} stop working immediately.`;
+      if (!(await confirmByTyping(message, k.name, "Revoke"))) return;
       await api("DELETE", `/api/keys/${encodeURIComponent(k.access_key)}`);
       await renderKeys();
     }))));
