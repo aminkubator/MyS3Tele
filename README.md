@@ -13,6 +13,8 @@ Backend hanya menyimpan **blob tanpa nama yang tidak berubah**. Semua urusan S3 
 
 ListBuckets, CreateBucket, HeadBucket, DeleteBucket, PutObject, GetObject (+Range), HeadObject, DeleteObject, DeleteObjects, CopyObject, ListObjects (V1), ListObjectsV2, CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload.
 
+User metadata (`x-amz-meta-*`, maksimal 2 KiB) disimpan dan dikembalikan oleh GetObject/HeadObject, ikut tersalin oleh CopyObject (kecuali `MetadataDirective=REPLACE`).
+
 **Presigned URL** (mis. `Storage::temporaryUrl()` di Laravel) untuk GET dan PUT didukung; URL yang diubah, untuk key lain, atau kedaluwarsa ditolak.
 
 Bila Telegram membalas FloodWait lebih lama dari yang ditunggu otomatis, upload dijawab `503 SlowDown` (bagian yang sempat terkirim dihapus). SDK S3 mengulang respons itu sendiri dengan jeda.
@@ -168,6 +170,25 @@ yang diturunkan dari master key. Backup DB berisi profil koneksi tanpa rahasiany
 - **Spring Boot / AWS SDK Java v2**: `S3Client.builder().endpointOverride(URI.create("http://gateway:9000")).forcePathStyle(true).region(Region.US_EAST_1)`
 - **Hono / Node (`@aws-sdk/client-s3`)**: `new S3Client({ endpoint: "http://gateway:9000", forcePathStyle: true, region: "us-east-1", credentials })`
 - **rclone**: `type = s3`, `provider = Other`, `force_path_style = true`
+
+## Mount sebagai drive (rclone)
+
+Bucket bisa dipakai sebagai folder/drive biasa di Linux, Windows dan macOS lewat [rclone](https://rclone.org/downloads/).
+Buat key di console (**Access Keys**), lalu buka **Mount as a drive with rclone** pada kartu key baru: isinya
+sudah siap ditempel ke `rclone.conf` (lokasinya: `rclone config file`). Sesuaikan `endpoint` bila komputer klien
+menjangkau gateway lewat alamat lain.
+
+| OS | Perlu | Perintah |
+| --- | --- | --- |
+| Linux | `fuse3` | `rclone mount mys3tele:BUCKET ~/MyS3Tele --vfs-cache-mode full` |
+| Windows | [WinFsp](https://winfsp.dev) | `rclone mount mys3tele:BUCKET M: --vfs-cache-mode full` |
+| macOS | tidak ada (NFS bawaan) | `rclone nfsmount mys3tele:BUCKET ~/MyS3Tele --vfs-cache-mode full` |
+
+`--vfs-cache-mode full` wajib untuk backend selambat Telegram: file dibaca/ditulis di cache lokal dulu dan di-upload
+di belakang (setelah ~5 detik tidak berubah), sehingga editor, pemutar video dan seek di file besar berjalan normal.
+Tanggal file disimpan sebagai metadata objek (`x-amz-meta-mtime`). Catatan: rename folder = salin + hapus tiap
+objek (S3 tidak punya rename), tapi di sini salinan hanya mencatat ulang metadata, tanpa upload ulang. Mengubah
+sebagian file besar berarti meng-upload ulang seluruh file. Jangan unmount saat upload di belakang belum selesai.
 
 ## Menambah backend
 

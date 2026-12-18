@@ -227,7 +227,10 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
         }
     });
 
-    let console = Arc::new(console::Console::new(gateway.clone(), Arc::clone(&auth), backend, paths, connections));
+    let s3_listener = listen("MYS3_ADDR", "127.0.0.1:9000").await?;
+    let console_listener = listen("MYS3_CONSOLE_ADDR", "127.0.0.1:9001").await?;
+    let s3_port = s3_listener.local_addr()?.port();
+    let console = Arc::new(console::Console::new(gateway.clone(), Arc::clone(&auth), backend, paths, connections, s3_port));
     let service = {
         let mut b = S3ServiceBuilder::new(gateway);
         b.set_auth(auth::Shared(Arc::clone(&auth)));
@@ -239,8 +242,6 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
         async move { Ok::<_, std::convert::Infallible>(console.handle(req.map(Body::from)).await) }
     });
 
-    let s3_listener = listen("MYS3_ADDR", "127.0.0.1:9000").await?;
-    let console_listener = listen("MYS3_CONSOLE_ADDR", "127.0.0.1:9001").await?;
     if !console_listener.local_addr()?.ip().is_loopback() {
         // shortcut: no TLS; the console carries login codes and cloud credentials, so serve it on
         // loopback or put it behind a TLS reverse proxy.

@@ -329,6 +329,10 @@ $("key-form").addEventListener("submit", async (e) => {
     await renderKeys();
     $("new-access").textContent = key.access_key;
     $("new-secret").textContent = key.secret_key;
+    const host = location.hostname.includes(":") ? `[${location.hostname}]` : location.hostname; // IPv6
+    $("new-rclone").textContent = ["[mys3tele]", "type = s3", "provider = Other", `access_key_id = ${key.access_key}`,
+      `secret_access_key = ${key.secret_key}`, `endpoint = http://${host}:${key.s3_port}`, "region = us-east-1",
+      "force_path_style = true"].join("\n");
     $("new-key").hidden = false;
   } catch (err) { report(err); }
 });

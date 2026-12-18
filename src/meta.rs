@@ -74,6 +74,8 @@ pub struct ObjectMeta {
     pub size: u64,
     pub etag: String,
     pub content_type: Option<String>,
+    /// User metadata as a JSON object.
+    pub metadata: Option<String>,
     pub modified: i64,
     pub pieces: Vec<Piece>,
 }
@@ -224,6 +226,11 @@ impl Meta {
         if !exists(&conn, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('buckets') WHERE name = 'connection')", ()).await? {
             conn.execute("ALTER TABLE buckets ADD COLUMN connection INTEGER REFERENCES connections(id)", ()).await?;
         }
+        // Added later: user metadata (`x-amz-meta-*`) as a JSON object, NULL when there is none.
+        // One transaction: the check looks at `objects` only, so both columns must land together.
+        if !exists(&conn, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('objects') WHERE name = 'metadata')", ()).await? {
+            conn.execute_batch("BEGIN; ALTER TABLE objects ADD COLUMN metadata TEXT; ALTER TABLE uploads ADD COLUMN metadata TEXT; COMMIT;").await?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -295,7 +302,7 @@ impl Meta {
 
     pub async fn object(&self, bucket: &str, key: &str) -> Result<Option<ObjectMeta>> {
         let conn = self.conn.lock().await;
-        let sql = "SELECT id, size, etag, content_type, modified FROM objects WHERE bucket = ?1 AND key = ?2";
+        let sql = "SELECT id, size, etag, content_type, modified, metadata FROM objects WHERE bucket = ?1 AND key = ?2";
         let Some(row) = conn.query(sql, params![bucket, key]).await?.next().await? else { return Ok(None) };
         let id: i64 = row.get(0)?;
         let sql = "SELECT blob, size FROM pieces WHERE object_id = ?1 ORDER BY idx";
@@ -304,6 +311,7 @@ impl Meta {
             size: row.get(1)?,
             etag: row.get(2)?,
             content_type: row.get(3)?,
+            metadata: row.get(5)?,
             modified: row.get(4)?,
             pieces,
         }))
@@ -312,12 +320,14 @@ impl Meta {
     /// Makes `key` point at `pieces`, replacing any previous version. When
     /// `upload_id` is given, that multipart upload is consumed in the same
     /// transaction. Freed blobs go to the deletion queue.
+    #[allow(clippy::too_many_arguments)] // one per column written; a struct would only rename them
     pub async fn put_object(
         &self,
         bucket: &str,
         key: &str,
         etag: &str,
         content_type: Option<&str>,
+        metadata: Option<&str>,
         pieces: &[Piece],
         upload_id: Option<&str>,
     ) -> Result<()> {
@@ -326,8 +336,8 @@ impl Meta {
         let mut maybe_free = remove_object(&tx, bucket, key).await?;
         let size = size_of(pieces.iter().map(|p| p.size).sum())?;
         tx.execute(
-            "INSERT INTO objects (bucket, key, size, etag, content_type, modified) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![bucket, key, size, etag, content_type, now()],
+            "INSERT INTO objects (bucket, key, size, etag, content_type, modified, metadata) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![bucket, key, size, etag, content_type, now(), metadata],
         )
         .await?;
         let id = tx.last_insert_rowid();
@@ -458,19 +468,19 @@ impl Meta {
         rows(&conn, "SELECT id FROM uploads WHERE created < ?1", params![cutoff], |r| r.get(0)).await
     }
 
-    pub async fn create_upload(&self, bucket: &str, key: &str, content_type: Option<&str>) -> Result<String> {
+    pub async fn create_upload(&self, bucket: &str, key: &str, content_type: Option<&str>, metadata: Option<&str>) -> Result<String> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let conn = self.conn.lock().await;
-        conn.execute("INSERT INTO uploads VALUES (?1, ?2, ?3, ?4, ?5)", params![id.as_str(), bucket, key, content_type, now()])
-            .await?;
+        let sql = "INSERT INTO uploads (id, bucket, key, content_type, created, metadata) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+        conn.execute(sql, params![id.as_str(), bucket, key, content_type, now(), metadata]).await?;
         Ok(id)
     }
 
-    /// The pending upload `id` for exactly this bucket and key: `Some(content_type)`.
-    pub async fn upload(&self, id: &str, bucket: &str, key: &str) -> Result<Option<Option<String>>> {
+    /// The pending upload `id` for exactly this bucket and key: `Some((content_type, metadata))`.
+    pub async fn upload(&self, id: &str, bucket: &str, key: &str) -> Result<Option<(Option<String>, Option<String>)>> {
         let conn = self.conn.lock().await;
-        let sql = "SELECT content_type FROM uploads WHERE id = ?1 AND bucket = ?2 AND key = ?3";
-        Ok(rows(&conn, sql, params![id, bucket, key], |r| r.get(0)).await?.pop())
+        let sql = "SELECT content_type, metadata FROM uploads WHERE id = ?1 AND bucket = ?2 AND key = ?3";
+        Ok(rows(&conn, sql, params![id, bucket, key], |r| Ok((r.get(0)?, r.get(1)?))).await?.pop())
     }
 
     /// Records a part (replacing a re-sent one). Freed blobs go to the deletion queue.
@@ -604,7 +614,7 @@ mod tests {
         let meta = Meta::open(":memory:").await.unwrap();
         assert!(meta.create_bucket("b", None).await.unwrap());
         for (i, k) in keys.iter().enumerate() {
-            meta.put_object("b", k, "e", None, &piece(&format!("blob{i}")), None).await.unwrap();
+            meta.put_object("b", k, "e", None, None, &piece(&format!("blob{i}")), None).await.unwrap();
         }
         meta
     }
@@ -636,10 +646,10 @@ mod tests {
         assert!(meta.key_exists("AK1").await.unwrap());
         assert_eq!(meta.keys().await.unwrap()[0].name, "laravel");
         // A copy shares its blob, so it adds an object but no stored bytes.
-        meta.put_object("b", "copy", "e", None, &piece("blob0"), None).await.unwrap();
+        meta.put_object("b", "copy", "e", None, None, &piece("blob0"), None).await.unwrap();
         let id = meta.create_connection("disk", "local", "{}").await.unwrap().unwrap();
         assert!(meta.create_bucket("on-disk", Some(id)).await.unwrap());
-        meta.put_object("on-disk", "k", "e", None, &[Piece { blob: format!("@{id}:z"), size: 5 }], None).await.unwrap();
+        meta.put_object("on-disk", "k", "e", None, None, &[Piece { blob: format!("@{id}:z"), size: 5 }], None).await.unwrap();
         let stats = meta.stats().await.unwrap();
         let usage: Vec<_> = stats.usage.iter().map(|u| (u.connection, u.buckets, u.objects, u.bytes, u.uploads)).collect();
         assert_eq!(usage, [(None, 1, 3, 2, 0), (Some(id), 1, 1, 5, 0)]);
@@ -696,11 +706,11 @@ mod tests {
     #[tokio::test]
     async fn blobs_freed_only_when_unreferenced() {
         let meta = db_with(&[]).await;
-        meta.put_object("b", "k1", "e", None, &piece("shared"), None).await.unwrap();
-        meta.put_object("b", "k2", "e", None, &piece("shared"), None).await.unwrap(); // copy shares blob
+        meta.put_object("b", "k1", "e", None, None, &piece("shared"), None).await.unwrap();
+        meta.put_object("b", "k2", "e", None, None, &piece("shared"), None).await.unwrap(); // copy shares blob
         meta.delete_objects("b", &["k1"]).await.unwrap();
         assert!(garbage(&meta).await.is_empty());
-        meta.put_object("b", "k2", "e", None, &piece("new"), None).await.unwrap();
+        meta.put_object("b", "k2", "e", None, None, &piece("new"), None).await.unwrap();
         assert_eq!(garbage(&meta).await, ["shared"]);
         assert!(!meta.delete_bucket("b").await.unwrap());
         meta.delete_objects("b", &["k2", "missing"]).await.unwrap();
@@ -722,10 +732,10 @@ mod tests {
     #[tokio::test]
     async fn freed_blob_reused_by_copy_is_kept() {
         let meta = db_with(&[]).await;
-        meta.put_object("b", "src", "e", None, &piece("x"), None).await.unwrap();
+        meta.put_object("b", "src", "e", None, None, &piece("x"), None).await.unwrap();
         meta.delete_objects("b", &["src"]).await.unwrap();
         // A copy that read the source just before the delete now points at "x".
-        meta.put_object("b", "dst", "e", None, &piece("x"), None).await.unwrap();
+        meta.put_object("b", "dst", "e", None, None, &piece("x"), None).await.unwrap();
         assert!(garbage(&meta).await.is_empty(), "referenced again, so it leaves the queue");
         meta.delete_objects("b", &["dst"]).await.unwrap();
         assert_eq!(garbage(&meta).await, ["x"], "and is queued again when freed again");
@@ -734,11 +744,11 @@ mod tests {
     #[tokio::test]
     async fn freeing_again_restarts_the_delay() {
         let meta = db_with(&[]).await;
-        meta.put_object("b", "src", "e", None, &piece("x"), None).await.unwrap();
+        meta.put_object("b", "src", "e", None, None, &piece("x"), None).await.unwrap();
         meta.delete_objects("b", &["src"]).await.unwrap();
         // Freed long ago, then reused by a copy before any sweep looked at it.
         meta.conn.lock().await.execute("UPDATE garbage SET freed = 0", ()).await.unwrap();
-        meta.put_object("b", "dst", "e", None, &piece("x"), None).await.unwrap();
+        meta.put_object("b", "dst", "e", None, None, &piece("x"), None).await.unwrap();
         meta.delete_objects("b", &["dst"]).await.unwrap();
         assert!(meta.due_garbage(now() - 60, 100).await.unwrap().is_empty(), "the copy's readers get the full delay");
     }
@@ -746,7 +756,7 @@ mod tests {
     #[tokio::test]
     async fn stale_uploads_by_age() {
         let meta = db_with(&[]).await;
-        let id = meta.create_upload("b", "k", None).await.unwrap();
+        let id = meta.create_upload("b", "k", None, None).await.unwrap();
         assert_eq!(meta.stale_uploads(now() + 10).await.unwrap(), [id]);
         assert!(meta.stale_uploads(now() - 10).await.unwrap().is_empty());
     }
@@ -754,8 +764,8 @@ mod tests {
     #[tokio::test]
     async fn multipart_complete_frees_unused_parts() {
         let meta = db_with(&[]).await;
-        let id = meta.create_upload("b", "big", None).await.unwrap();
-        assert_eq!(meta.upload(&id, "b", "big").await.unwrap(), Some(None));
+        let id = meta.create_upload("b", "big", None, None).await.unwrap();
+        assert_eq!(meta.upload(&id, "b", "big").await.unwrap(), Some((None, None)));
         assert!(meta.upload(&id, "b", "other").await.unwrap().is_none(), "upload is bound to its key");
         for (n, blob) in [(1, "p1"), (2, "p2"), (3, "p3")] {
             meta.put_part(&id, n, &piece(blob)[0], "e").await.unwrap();
@@ -763,7 +773,7 @@ mod tests {
         meta.put_part(&id, 2, &piece("p2b")[0], "e").await.unwrap();
         assert_eq!(garbage(&meta).await, ["p2"]);
         let used: Vec<Piece> = meta.parts(&id).await.unwrap().into_iter().filter(|p| p.number != 3).map(|p| p.piece).collect();
-        meta.put_object("b", "big", "e-2", None, &used, Some(&id)).await.unwrap();
+        meta.put_object("b", "big", "e-2", None, None, &used, Some(&id)).await.unwrap();
         assert_eq!(garbage(&meta).await, ["p2", "p3"]);
         assert!(meta.upload(&id, "b", "big").await.unwrap().is_none());
         let obj = meta.object("b", "big").await.unwrap().unwrap();

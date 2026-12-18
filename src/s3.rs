@@ -50,6 +50,20 @@ fn write_failed(e: std::io::Error) -> S3Error {
     s3_error!(InternalError, "storage backend write failed")
 }
 
+/// User metadata (`x-amz-meta-*`) as stored: a JSON object, `None` when empty. Capped at 2 KiB of
+/// names and values, as S3 does, so clients cannot grow the DB through headers.
+fn metadata_json(metadata: Option<Metadata>) -> S3Result<Option<String>> {
+    let Some(metadata) = metadata.filter(|m| !m.is_empty()) else { return Ok(None) };
+    if metadata.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > 2048 {
+        return Err(s3_error!(MetadataTooLarge, "user metadata is limited to 2 KiB"));
+    }
+    serde_json::to_string(&metadata).map(Some).map_err(internal)
+}
+
+fn metadata_of(json: Option<String>) -> Option<Metadata> {
+    json.and_then(|json| serde_json::from_str(&json).ok())
+}
+
 fn hex(md5: [u8; 16]) -> String {
     format!("{:032x}", u128::from_be_bytes(md5))
 }
@@ -191,9 +205,10 @@ impl Gateway {
         Ok(())
     }
 
-    /// Content type of the pending upload, which must belong to this bucket and key.
-    async fn upload(&self, id: &str, bucket: &str, key: &str) -> S3Result<Option<String>> {
-        self.meta.upload(id, bucket, key).await.map_err(internal)?.ok_or_else(|| s3_error!(NoSuchUpload))
+    /// Fails unless the pending upload exists and belongs to this bucket and key.
+    async fn upload(&self, id: &str, bucket: &str, key: &str) -> S3Result<()> {
+        self.meta.upload(id, bucket, key).await.map_err(internal)?.ok_or_else(|| s3_error!(NoSuchUpload))?;
+        Ok(())
     }
 
     async fn object(&self, bucket: &str, key: &str) -> S3Result<ObjectMeta> {
@@ -339,6 +354,7 @@ impl S3 for Gateway {
     async fn put_object(&self, req: S3Request<PutObjectInput>) -> S3Result<S3Response<PutObjectOutput>> {
         let mut input = req.input;
         self.require_bucket(&input.bucket).await?;
+        let metadata = metadata_json(input.metadata.take())?;
         let integrity = integrity_of!(input);
         let (piece, etag) = self.ingest(&input.bucket, input.body.take(), input.content_length, integrity, req.trailing_headers).await?;
         let write = self.meta.put_object(
@@ -346,6 +362,7 @@ impl S3 for Gateway {
             &input.key,
             &etag,
             input.content_type.as_deref(),
+            metadata.as_deref(),
             std::slice::from_ref(&piece),
             None,
         );
@@ -379,6 +396,7 @@ impl S3 for Gateway {
             content_length: Some((range.end - range.start) as i64),
             content_range,
             content_type: obj.content_type,
+            metadata: metadata_of(obj.metadata),
             e_tag: Some(ETag::Strong(obj.etag)),
             last_modified: Some(timestamp(obj.modified)),
             accept_ranges: Some("bytes".into()),
@@ -391,6 +409,7 @@ impl S3 for Gateway {
         Ok(S3Response::new(HeadObjectOutput {
             content_length: Some(obj.size as i64),
             content_type: obj.content_type,
+            metadata: metadata_of(obj.metadata),
             e_tag: Some(ETag::Strong(obj.etag)),
             last_modified: Some(timestamp(obj.modified)),
             accept_ranges: Some("bytes".into()),
@@ -423,9 +442,10 @@ impl S3 for Gateway {
         self.require_bucket(&input.bucket).await?;
         let src = self.object(src_bucket, src_key).await?;
         let replace = input.metadata_directive.as_ref().is_some_and(|d| d.as_str() == MetadataDirective::REPLACE);
-        let content_type = if replace { input.content_type } else { src.content_type };
+        let (content_type, metadata) =
+            if replace { (input.content_type, metadata_json(input.metadata)?) } else { (src.content_type, src.metadata) };
         self.meta
-            .put_object(&input.bucket, &input.key, &src.etag, content_type.as_deref(), &src.pieces, None)
+            .put_object(&input.bucket, &input.key, &src.etag, content_type.as_deref(), metadata.as_deref(), &src.pieces, None)
             .await
             .map_err(internal)?;
         let result = CopyObjectResult {
@@ -482,7 +502,8 @@ impl S3 for Gateway {
     ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
         let input = req.input;
         self.require_bucket(&input.bucket).await?;
-        let id = self.meta.create_upload(&input.bucket, &input.key, input.content_type.as_deref()).await.map_err(internal)?;
+        let metadata = metadata_json(input.metadata)?;
+        let id = self.meta.create_upload(&input.bucket, &input.key, input.content_type.as_deref(), metadata.as_deref()).await.map_err(internal)?;
         Ok(S3Response::new(CreateMultipartUploadOutput {
             bucket: Some(input.bucket),
             key: Some(input.key),
@@ -513,7 +534,7 @@ impl S3 for Gateway {
         if wanted.is_empty() {
             return Err(s3_error!(MalformedXML, "no parts given"));
         }
-        let Some(content_type) = self.meta.upload(&input.upload_id, &bucket, &key).await.map_err(internal)? else {
+        let Some((content_type, metadata)) = self.meta.upload(&input.upload_id, &bucket, &key).await.map_err(internal)? else {
             // A retry after a successful complete (e.g. the response was lost) must succeed too:
             // the request's part ETags reproduce the stored object's ETag.
             let sent: Option<Vec<&str>> = wanted.iter().map(|p| p.e_tag.as_ref().map(|e| e.value())).collect();
@@ -547,7 +568,7 @@ impl S3 for Gateway {
         }
         let etag = multipart_etag(&etags).ok_or_else(|| internal("stored part ETag is not an MD5"))?;
         self.meta
-            .put_object(&bucket, &key, &etag, content_type.as_deref(), &pieces, Some(&input.upload_id))
+            .put_object(&bucket, &key, &etag, content_type.as_deref(), metadata.as_deref(), &pieces, Some(&input.upload_id))
             .await
             .map_err(internal)?;
         Ok(S3Response::new(CompleteMultipartUploadOutput {
@@ -584,6 +605,15 @@ mod tests {
         assert_eq!(etag, format!("{}-2", hex(md5.finalize())));
         assert!(multipart_etag(&["zz"]).is_none());
         assert!(multipart_etag(&["zz0175b9c0f1b6a831c399e269772661"]).is_none());
+    }
+
+    #[test]
+    fn user_metadata_is_capped_at_2_kib() {
+        let meta = |value: &str| Some(Metadata::from([("k".to_owned(), value.to_owned())]));
+        assert_eq!(metadata_json(meta("v")).unwrap().as_deref(), Some(r#"{"k":"v"}"#));
+        assert_eq!(metadata_json(Some(Metadata::new())).unwrap(), None);
+        assert_eq!(*metadata_json(meta(&"v".repeat(2048))).unwrap_err().code(), S3ErrorCode::MetadataTooLarge);
+        assert_eq!(metadata_of(Some(r#"{"k":"v"}"#.into())), meta("v"));
     }
 
     #[test]

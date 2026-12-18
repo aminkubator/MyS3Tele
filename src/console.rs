@@ -42,6 +42,8 @@ pub struct Console {
     /// Where the DB, secrets and key live: the DB size and exports read them.
     paths: Paths,
     connections: Arc<Connections>,
+    /// The S3 gateway's port, for the client settings shown with a new key.
+    s3_port: u16,
 }
 
 type Resp = Response<Body>;
@@ -108,6 +110,7 @@ impl Console {
         backend: Option<String>,
         paths: Paths,
         connections: Arc<Connections>,
+        s3_port: u16,
     ) -> Self {
         let meta = Arc::clone(&gateway.meta);
         Self {
@@ -119,6 +122,7 @@ impl Console {
             backend,
             paths,
             connections,
+            s3_port,
         }
     }
 
@@ -563,6 +567,7 @@ impl Console {
                 "secret_key": secret_key,
                 "name": name,
                 "buckets": buckets,
+                "s3_port": self.s3_port,
             }),
         ))
     }
@@ -671,7 +676,7 @@ mod tests {
             key_file: dir.join("key"),
             env_file: dir.join("env"),
         };
-        Console::new(gateway, auth, backend, paths, connections)
+        Console::new(gateway, auth, backend, paths, connections, 9000)
     }
 
     #[tokio::test]

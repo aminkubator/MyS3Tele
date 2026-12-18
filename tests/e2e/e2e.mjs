@@ -102,6 +102,24 @@ await s3.send(new CopyObjectCommand({ Bucket: B, Key: "c1", CopySource: `${B}/do
 assert.equal((await s3.send(new HeadObjectCommand({ Bucket: B, Key: "c1" }))).ContentType, "image/png");
 await s3.send(new DeleteObjectCommand({ Bucket: B, Key: "c1" }));
 
+// User metadata (rclone keeps file times in x-amz-meta-mtime) on put, multipart, copy and get
+const Metadata = { mtime: "1577934245.5" };
+await s3.send(new PutObjectCommand({ Bucket: B, Key: "m1", Body: "x", Metadata }));
+assert.deepEqual((await s3.send(new HeadObjectCommand({ Bucket: B, Key: "m1" }))).Metadata, Metadata);
+const got = await s3.send(new GetObjectCommand({ Bucket: B, Key: "m1" }));
+await got.Body.transformToString(); // an unread body keeps its socket (and node) alive
+assert.deepEqual(got.Metadata, Metadata);
+await s3.send(new CopyObjectCommand({ Bucket: B, Key: "m2", CopySource: `${B}/m1` }));
+assert.deepEqual((await s3.send(new HeadObjectCommand({ Bucket: B, Key: "m2" }))).Metadata, Metadata, "copy keeps metadata");
+await s3.send(new CopyObjectCommand({ Bucket: B, Key: "m2", CopySource: `${B}/m1`, Metadata: { mtime: "1" }, MetadataDirective: "REPLACE" }));
+assert.deepEqual((await s3.send(new HeadObjectCommand({ Bucket: B, Key: "m2" }))).Metadata, { mtime: "1" });
+const mp = await s3.send(new CreateMultipartUploadCommand({ Bucket: B, Key: "m3", Metadata }));
+const mpPart = await s3.send(new UploadPartCommand({ Bucket: B, Key: "m3", UploadId: mp.UploadId, PartNumber: 1, Body: "x" }));
+await s3.send(new CompleteMultipartUploadCommand({ Bucket: B, Key: "m3", UploadId: mp.UploadId, MultipartUpload: { Parts: [{ PartNumber: 1, ETag: mpPart.ETag }] } }));
+assert.deepEqual((await s3.send(new HeadObjectCommand({ Bucket: B, Key: "m3" }))).Metadata, Metadata, "multipart keeps metadata");
+await assert.rejects(s3.send(new PutObjectCommand({ Bucket: B, Key: "m4", Body: "x", Metadata: { big: "v".repeat(3000) } })), (e) => e.name === "MetadataTooLarge");
+await s3.send(new DeleteObjectsCommand({ Bucket: B, Delete: { Objects: ["m1", "m2", "m3"].map((Key) => ({ Key })) } }));
+
 // A retried CompleteMultipartUpload (response lost) succeeds with the same ETag
 const { UploadId } = await s3.send(new CreateMultipartUploadCommand({ Bucket: B, Key: "mp" }));
 const { ETag: partTag } = await s3.send(new UploadPartCommand({ Bucket: B, Key: "mp", UploadId, PartNumber: 1, Body: "part" }));
