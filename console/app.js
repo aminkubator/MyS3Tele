@@ -488,7 +488,34 @@ async function renderConnections() {
       el("td", { textContent: "set by environment variables" }), el("td"), connectionCheck("td"), el("td")));
   }
   $("connections").replaceChildren(...orEmpty(rows, 6, "No connections yet. Add one below."));
+  // "" stands for the environment backend (null in the API).
+  const telegram = c.connections.filter((x) => x.kind === "telegram" && !x.error).map((x) => [String(x.id), x.name]);
+  if (c.default?.startsWith("telegram")) telegram.unshift(["", "(environment)"]);
+  $("bot-connection").replaceChildren(...telegram.map(([value, textContent]) => el("option", { value, textContent })));
+  $("bot-section").hidden = telegram.length === 0;
+  const connectionName = new Map(telegram);
+  $("bots").replaceChildren(...c.bots.map((bot) => el("li", {},
+    `${bot.name}, for ${connectionName.get(bot.connection === null ? "" : String(bot.connection))} `,
+    dangerButton("Remove", async () => {
+      if (!(await confirmByTyping(`Remove helper bot ${bot.name}? Its session is deleted from this server.`, bot.name))) return;
+      await api("POST", "/api/connections/bots/remove", bot);
+      await renderConnections();
+    }))));
 }
+
+$("bot-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  showError();
+  const form = new FormData(e.target);
+  const button = e.submitter;
+  button.disabled = true; // signing the bot in and checking it can post takes a moment
+  try {
+    const connection = form.get("connection") === "" ? null : Number(form.get("connection"));
+    await api("POST", "/api/connections/bots", { connection, api_hash: form.get("api_hash"), token: form.get("token") });
+    e.target.reset();
+    await renderConnections(); // the connection's status now lists the bot
+  } catch (err) { report(err); } finally { button.disabled = false; }
+});
 
 $("conn-kind").addEventListener("change", renderConnectionFields);
 renderConnectionFields();

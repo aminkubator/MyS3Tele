@@ -53,7 +53,7 @@ Untuk development tanpa Telegram: `MYS3_BACKEND=local MYS3_LOCAL_DIR=./data ... 
 | `MYS3_TG_SESSION` | `telegram.session` | **Rahasia**: akses penuh ke akun Telegram (file dibuat 0600) |
 | `MYS3_TG_CHANNEL` | | ID channel format Bot API (`-100…`). Bot harus admin channel dengan izin *Post*, *Edit* (untuk pin pesan backup) dan *Delete messages*; akun user cukup anggota. |
 | `MYS3_TG_SEGMENT_BYTES` | 2 097 152 000 | Ukuran maksimum per pesan (batas akun non-Premium) |
-| `MYS3_TG_CONCURRENCY` | `2` | Jumlah transfer Telegram paralel, masing-masing untuk upload dan download (untuk menghindari FloodWait) |
+| `MYS3_TG_CONCURRENCY` | `2` | Jumlah transfer Telegram paralel per akun (akun utama dan tiap bot pembantu), masing-masing untuk upload dan download (untuk menghindari FloodWait) |
 | `MYS3_ENCRYPTION_KEY` | | Master key enkripsi at-rest (32 byte, base64). **Wajib untuk backend telegram.** Opsional untuk `local`. Bila kosong, dibaca dari `MYS3_KEY_FILE`. |
 | `MYS3_KEY_FILE` | `mys3tele.key` | File master key yang dibuat dari console (0600). **Rahasia; simpan salinannya di password manager.** |
 | `MYS3_CONN_DIR` | `connections` | **Rahasia**: session Telegram dan `rclone.conf` milik koneksi console (file 0600) |
@@ -146,6 +146,15 @@ Setiap bucket memilih koneksinya saat dibuat dan tetap di sana. Bucket yang dibu
 3. **Google Drive, Dropbox, S3, dan backend [rclone](https://rclone.org/overview/) lain**: butuh program `rclone` di server.
    Untuk Drive/Dropbox, jalankan `rclone authorize "drive"` (atau `"dropbox"`) di komputer yang punya browser, lalu tempel JSON token-nya.
    Untuk S3, pakai key yang dibatasi ke satu bucket.
+
+**Bot pembantu (pool)**: koneksi Telegram (termasuk backend environment) bisa diberi bot tambahan di Connections → **Add a helper bot**
+(API hash + bot token). Buat bot di @BotFather lalu jadikan admin channel dengan izin *Post* dan *Delete messages*; saat ditambahkan,
+bot dicek dengan mengirim dan menghapus satu pesan. Upload dan download bergiliran memakai semua akun; akun yang kena FloodWait
+diistirahatkan sampai waktunya habis, dan bila semua sedang istirahat, klien mendapat `503 SlowDown`. Penghapusan dicoba lewat bot
+dulu (admin), karena akun user biasa hanya boleh menghapus pesannya sendiri. Pesan backup DB yang di-pin tetap milik akun utama.
+Bot dicek ulang setiap start; yang gagal (token dicabut, bukan admin lagi) dilewati dengan peringatan di log. Bot yang
+kehilangan haknya saat berjalan diistirahatkan 10 menit (klien mendapat `503 SlowDown` dan mengulang lewat akun lain).
+Bot bisa dilepas lewat tombol **Remove**; session-nya ikut dihapus.
 
 Koneksi dicek saat ditambahkan; yang gagal tidak disimpan. Koneksi hanya bisa dihapus bila tidak ada lagi bucket dan data di dalamnya.
 

@@ -182,6 +182,8 @@ impl Console {
             (&Method::GET, "/api/connections") => self.list_connections().await,
             (&Method::POST, "/api/connections") => Ok(self.add_connection(req).await),
             (&Method::POST, "/api/connections/login") => Ok(self.answer_login(req).await),
+            (&Method::POST, "/api/connections/bots") => Ok(self.add_bot(req).await),
+            (&Method::POST, "/api/connections/bots/remove") => Ok(self.remove_bot(req).await),
             (&Method::GET, p) if p.starts_with("/api/connections/") => {
                 Ok(self.check_connection(&p["/api/connections/".len()..]).await)
             }
@@ -305,13 +307,18 @@ impl Console {
     }
 
     async fn list_connections(&self) -> crate::meta::Result<Resp> {
-        Ok(match self.connections.list().await {
-            Ok(list) => json_resp(
+        let listed = match self.connections.list().await {
+            Ok(list) => self.connections.bots().await.map(|bots| (list, bots)),
+            Err(e) => Err(e),
+        };
+        Ok(match listed {
+            Ok((list, bots)) => json_resp(
                 StatusCode::OK,
                 json!({
                     "key": self.connections.key_source(),
                     "default": self.backend,
                     "connections": list,
+                    "bots": bots,
                 }),
             ),
             Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
@@ -384,6 +391,35 @@ impl Console {
         let result = self.connections.answer(field("draft"), field("answer")).await;
         log_telegram_failure(&result);
         added(result)
+    }
+
+    /// Adds a helper bot to a Telegram connection (`connection: null`: the environment backend).
+    async fn add_bot(&self, req: Request<Body>) -> Resp {
+        let (conn, body) = match bot_request(req).await {
+            Ok(parsed) => parsed,
+            Err(resp) => return resp,
+        };
+        let field = |name: &str| body[name].as_str().unwrap_or_default().trim();
+        match self.connections.add_bot(conn, field("api_hash"), field("token")).await {
+            Ok(name) => json_resp(StatusCode::CREATED, json!({ "name": name })),
+            Err(e) => {
+                // Telegram errors name the failing step, never the token.
+                warn!("adding a helper bot failed: {e}");
+                error(StatusCode::BAD_REQUEST, &e)
+            }
+        }
+    }
+
+    async fn remove_bot(&self, req: Request<Body>) -> Resp {
+        let (conn, body) = match bot_request(req).await {
+            Ok(parsed) => parsed,
+            Err(resp) => return resp,
+        };
+        let name = body["name"].as_str().unwrap_or_default();
+        match self.connections.remove_bot(conn, name).await {
+            Ok(()) => json_resp(StatusCode::OK, json!({})),
+            Err(e) => error(StatusCode::BAD_REQUEST, &e),
+        }
     }
 
     /// The whole server's DB, secrets and key in one file sealed with the given password.
@@ -583,6 +619,18 @@ fn string_map(value: &Value) -> Option<std::collections::BTreeMap<String, String
         .collect()
 }
 
+/// A helper bot request's body and its `connection` (an id, or null for the environment backend).
+async fn bot_request(req: Request<Body>) -> Result<(Option<i64>, Value), Resp> {
+    let Some(body) = read_json(req).await else {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid JSON"));
+    };
+    let conn = body["connection"].as_i64();
+    if conn.is_none() && !body["connection"].is_null() {
+        return Err(error(StatusCode::BAD_REQUEST, "connection is an id or null"));
+    }
+    Ok((conn, body))
+}
+
 /// Bodies stay small; 16 KiB fits a cloud service-account JSON in connection options.
 async fn read_json(req: Request<Body>) -> Option<Value> {
     let bytes = req.into_body().store_all_limited(16 * 1024).await.ok()?;
@@ -624,6 +672,30 @@ mod tests {
             env_file: dir.join("env"),
         };
         Console::new(gateway, auth, backend, paths, connections)
+    }
+
+    #[tokio::test]
+    async fn helper_bots_need_a_bot_token_and_a_telegram_connection() {
+        let c = console().await;
+        let hash = "0123456789abcdef0123456789abcdef";
+        let add = |connection: Value, token: &str| {
+            json!({ "connection": connection, "api_hash": hash, "token": token })
+        };
+        let post = |body: Value| call(&c, Method::POST, "/api/connections/bots", body);
+        let (status, body) = post(add(Value::Null, "+15551234567")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"].as_str().unwrap().contains("bot token"), "{body}");
+        // The test console's environment backend is a local folder, not Telegram.
+        let (status, body) = post(add(Value::Null, "123:ABC_def")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("not an open Telegram connection"), "{error}");
+        let (status, _) = post(add(json!("1"), "123:ABC_def")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "connection must be a number");
+        let remove = json!({ "connection": null, "name": "@nobody_bot" });
+        let (status, body) = call(&c, Method::POST, "/api/connections/bots/remove", remove).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"].as_str().unwrap().contains("no such helper bot"), "{body}");
     }
 
     #[tokio::test]

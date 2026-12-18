@@ -75,7 +75,7 @@ fn load_key() -> Result<Option<(String, &'static str)>, BoxError> {
 /// `restore [n]`: rebuilds MYS3_DB from the n-th newest backup in the store (default 0).
 async fn restore(session: PathBuf) -> Result<(), BoxError> {
     let index = env::args().nth(2).map_or(Ok(0), |n| n.parse()).map_err(|_| "backup number must be 0, 1, 2, ...")?;
-    let (store, _) = backend(&session).await?.ok_or("set MYS3_BACKEND (and its settings) to the backend that holds the backups")?;
+    let (store, _, _) = backend(&session).await?.ok_or("set MYS3_BACKEND (and its settings) to the backend that holds the backups")?;
     let key = load_key()?;
     let store: Arc<dyn BlobStore> = match &key {
         Some((key, _)) => Arc::new(EncryptedStore::new(store, MasterKey::parse(key)?)),
@@ -135,26 +135,29 @@ fn read_password(prompt: &str) -> Result<String, BoxError> {
 
 /// The backend configured by environment variables, if any. Without MYS3_BACKEND it is
 /// Telegram when MYS3_TG_CHANNEL is set (as before connections existed), else none.
-async fn backend(session: &Path) -> Result<Option<(Arc<dyn BlobStore>, &'static str)>, BoxError> {
+/// A Telegram backend is also returned as itself, to take helper bots.
+async fn backend(session: &Path) -> Result<Option<(Arc<dyn BlobStore>, &'static str, Option<Arc<TelegramStore>>)>, BoxError> {
     let implied = if env::var("MYS3_TG_CHANNEL").is_ok() { "telegram" } else { "none" };
     Ok(Some(match var_or("MYS3_BACKEND", implied).as_str() {
         "none" => return Ok(None),
-        "telegram" => (
-            Arc::new(
-                TelegramStore::new(
-                    session,
-                    parsed("TG_API_ID", "")?,
-                    parsed("MYS3_TG_CHANNEL", "")?,
-                    parsed("MYS3_TG_SEGMENT_BYTES", &MAX_SEGMENT.to_string())?,
-                    parsed("MYS3_TG_CONCURRENCY", "2")?,
-                )
-                .await?,
-            ),
-            "telegram",
-        ),
-        "local" => (Arc::new(LocalStore::new(var_or("MYS3_LOCAL_DIR", "data")).await?), "local"),
+        "telegram" => {
+            let store = Arc::new(env_telegram(session).await?);
+            (Arc::clone(&store) as Arc<dyn BlobStore>, "telegram", Some(store))
+        }
+        "local" => (Arc::new(LocalStore::new(var_or("MYS3_LOCAL_DIR", "data")).await?), "local", None),
         other => return Err(format!("unknown MYS3_BACKEND {other:?}; use `telegram`, `local` or `none`").into()),
     }))
+}
+
+async fn env_telegram(session: &Path) -> Result<TelegramStore, BoxError> {
+    TelegramStore::new(
+        session,
+        parsed("TG_API_ID", "")?,
+        parsed("MYS3_TG_CHANNEL", "")?,
+        parsed("MYS3_TG_SEGMENT_BYTES", &MAX_SEGMENT.to_string())?,
+        parsed("MYS3_TG_CONCURRENCY", "2")?,
+    )
+    .await
 }
 
 async fn serve(session: PathBuf) -> Result<(), BoxError> {
@@ -170,13 +173,13 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
         }
         None => None,
     };
-    let (default, backend) = match backend(&session).await? {
-        Some((store, name)) => {
+    let (default, backend, env_pool) = match backend(&session).await? {
+        Some((store, name, pool)) => {
             let required = name == "telegram" && var_or("MYS3_ENCRYPTION", "on") != "off";
             let (store, encrypted) = store::crypt::configure(store, &meta, key.as_ref().map(|(k, _)| k.as_str()), required).await?;
-            (Some(store), Some(if encrypted { format!("{name} (encrypted)") } else { name.to_owned() }))
+            (Some(store), Some(if encrypted { format!("{name} (encrypted)") } else { name.to_owned() }), pool)
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     let stores = Arc::new(Stores::new(default));
     let connections = Arc::new(connections::Connections::new(
@@ -186,6 +189,9 @@ async fn serve(session: PathBuf) -> Result<(), BoxError> {
         paths.key_file.clone(),
         master,
     ));
+    if let Some(pool) = env_pool {
+        connections.attach_pool(None, pool).await?;
+    }
     connections.open_all().await?;
     // No anonymous mode: every S3 request must be SigV4-signed with the root key or an app key.
     let auth = Arc::new(auth::KeyAuth::new(var("MYS3_ACCESS_KEY")?, var("MYS3_SECRET_KEY")?, Arc::clone(&meta))?);

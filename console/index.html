@@ -61,6 +61,19 @@
       <p>Where bucket data is stored. A bucket keeps the connection chosen when it was created. Data is encrypted on this server before it reaches any connection.</p>
       <div id="key-card" class="card"></div>
       <table><thead><tr><th>Name</th><th>Type</th><th>Where</th><th class="num">Buckets</th><th>Status</th><th></th></tr></thead><tbody id="connections"></tbody></table>
+      <div id="bot-section" hidden>
+        <h3>Helper bots</h3>
+        <ul id="bots"></ul>
+        <form id="bot-form" class="card stack">
+          <p class="hint">More bots share the work of a Telegram connection: uploads and downloads take turns over all of them,
+            and a bot Telegram asks to wait is skipped until it may continue. Create the bot with @BotFather, then add it to the
+            channel as an admin who can post and delete messages.</p>
+          <label>Telegram connection <select name="connection" id="bot-connection"></select></label>
+          <label>API hash (the same app as the connection) <input name="api_hash" required autocomplete="off"></label>
+          <label>Bot token <input name="token" type="password" required autocomplete="off" placeholder="123456:ABC-..."></label>
+          <button>Add bot</button>
+        </form>
+      </div>
       <h3>Add a connection</h3>
       <form id="conn-form" class="card stack">
         <label>Type

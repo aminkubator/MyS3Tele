@@ -21,7 +21,7 @@ use crate::store::crypt::{EncryptedStore, MasterKey};
 use crate::store::local::LocalStore;
 use crate::store::rclone::{RcloneStore, rclone, run};
 use crate::store::stores::{Opened, Stores};
-use crate::store::telegram::{Login, MAX_SEGMENT, TelegramStore};
+use crate::store::telegram::{Login, MAX_SEGMENT, TelegramStore, is_bot_token};
 
 const RCLONE_PASSWORD_DOMAIN: &[u8] = b"mys3tele/rclone-config/v1";
 const NEED_KEY: &str = "set an encryption key first: this connection stores data with a third party";
@@ -100,11 +100,20 @@ pub struct Connections {
     /// The master key and where it came from ("environment" or "key file").
     key: RwLock<Option<(MasterKey, &'static str)>>,
     logins: Mutex<HashMap<String, Draft>>,
+    /// Open Telegram stores by connection (`None`: the environment backend), for helper bots.
+    pools: RwLock<HashMap<Option<i64>, Arc<TelegramStore>>>,
+    /// Serialises changes to a pool's saved helper list.
+    helpers_lock: Mutex<()>,
+}
+
+/// Settings row listing a Telegram store's helper bots, as a JSON array of `[name, session file]`.
+fn helpers_key(conn: Option<i64>) -> String {
+    conn.map_or_else(|| "telegram_helpers:env".to_owned(), |id| format!("telegram_helpers:{id}"))
 }
 
 impl Connections {
     pub fn new(meta: Arc<Meta>, stores: Arc<Stores>, dir: PathBuf, key_file: PathBuf, key: Option<(MasterKey, &'static str)>) -> Self {
-        Self { meta, stores, dir, key_file, key: RwLock::new(key), logins: Mutex::default() }
+        Self { meta, stores, dir, key_file, key: RwLock::new(key), logins: Mutex::default(), pools: RwLock::default(), helpers_lock: Mutex::default() }
     }
 
     pub fn stores(&self) -> &Arc<Stores> {
@@ -164,7 +173,9 @@ impl Connections {
                 master.as_ref().ok_or(NEED_KEY)?;
                 let api_id = i32::try_from(number(&cfg, "api_id")?).map_err(err)?;
                 let session = self.dir.join(text(&cfg, "session")?);
-                Arc::new(TelegramStore::new(&session, api_id, number(&cfg, "channel")?, MAX_SEGMENT, 2).await.map_err(err)?)
+                let store = Arc::new(TelegramStore::new(&session, api_id, number(&cfg, "channel")?, MAX_SEGMENT, 2).await.map_err(err)?);
+                self.attach_pool(Some(p.id), Arc::clone(&store)).await?;
+                store
             }
             other => return Err(format!("unknown connection kind {other:?}")),
         };
@@ -172,6 +183,79 @@ impl Connections {
             Some(key) => Arc::new(EncryptedStore::new(store, key)),
             None => store,
         })
+    }
+
+    /// The saved helper bots of `conn`, as `(name, session file)`.
+    async fn helpers(&self, conn: Option<i64>) -> Result<Vec<(String, String)>, String> {
+        let saved = self.meta.setting(&helpers_key(conn)).await.map_err(err)?;
+        Ok(saved.and_then(|list| serde_json::from_str(&list).ok()).unwrap_or_default())
+    }
+
+    async fn save_helpers(&self, conn: Option<i64>, helpers: &[(String, String)]) -> Result<(), String> {
+        self.meta.set_setting(&helpers_key(conn), &json!(helpers).to_string()).await.map_err(err)
+    }
+
+    /// Every saved helper bot, for the console.
+    pub async fn bots(&self) -> Result<Vec<Value>, String> {
+        let conns: Vec<Option<i64>> = self.pools.read().expect("pools lock").keys().copied().collect();
+        let mut bots = Vec::new();
+        for conn in conns {
+            bots.extend(self.helpers(conn).await?.into_iter().map(|(name, _)| json!({ "connection": conn, "name": name })));
+        }
+        Ok(bots)
+    }
+
+    /// Makes `store` the pool for `conn` and adds its saved helper bots. A helper that fails to
+    /// open or lost its channel rights is skipped (and stays listed, to be removed): the others
+    /// still carry the load.
+    pub async fn attach_pool(&self, conn: Option<i64>, store: Arc<TelegramStore>) -> Result<(), String> {
+        for (name, session) in self.helpers(conn).await? {
+            if let Err(e) = store.add_helper(&self.dir.join(&session)).await {
+                warn!("helper bot {name} is left out: {e}");
+            }
+        }
+        self.pools.write().expect("pools lock").insert(conn, store);
+        Ok(())
+    }
+
+    /// Signs a bot in as a helper of Telegram connection `conn` (`None`: the environment
+    /// backend) and keeps it for later starts. Returns the bot's `@username`.
+    pub async fn add_bot(&self, conn: Option<i64>, api_hash: &str, token: &str) -> Result<String, String> {
+        if !is_bot_token(token) || !printable(api_hash, 64) {
+            return Err("give the API hash and a bot token (from @BotFather)".into());
+        }
+        let store = self.pools.read().expect("pools lock").get(&conn).cloned().ok_or("this is not an open Telegram connection")?;
+        let session = format!("telegram-helper-{}.session", Uuid::new_v4());
+        let path = self.secrets_dir()?.join(&session);
+        let _guard = self.helpers_lock.lock().await;
+        let result: Result<String, String> = async {
+            Login::start(&path, store.api_id(), api_hash, token).await.map_err(err)?;
+            let name = store.add_helper(&path).await.map_err(err)?;
+            let mut helpers = self.helpers(conn).await?;
+            helpers.push((name.clone(), session.clone()));
+            self.save_helpers(conn, &helpers).await?;
+            Ok(name)
+        }
+        .await;
+        if result.is_err() {
+            // shortcut: a bot already in the live pool when the save failed stays until restart.
+            remove_session(&path);
+        }
+        result
+    }
+
+    /// Takes helper bot `name` off `conn`'s pool and deletes its session.
+    pub async fn remove_bot(&self, conn: Option<i64>, name: &str) -> Result<(), String> {
+        let _guard = self.helpers_lock.lock().await;
+        let mut helpers = self.helpers(conn).await?;
+        let at = helpers.iter().position(|(n, _)| n == name).ok_or("no such helper bot")?;
+        let (_, session) = helpers.remove(at);
+        self.save_helpers(conn, &helpers).await?;
+        if let Some(store) = self.pools.read().expect("pools lock").get(&conn) {
+            store.remove_helper(name);
+        }
+        remove_session(&self.dir.join(session));
+        Ok(())
     }
 
     fn rclone_store(&self, id: i64, cfg: &Value) -> Result<RcloneStore, String> {
@@ -259,6 +343,7 @@ impl Connections {
         self.stores.set(profile.id, opened);
         if let Err(e) = self.check(Some(profile.id)).await {
             self.stores.remove(profile.id);
+            self.pools.write().expect("pools lock").remove(&Some(profile.id));
             let _ = self.meta.delete_connection(profile.id).await;
             undo(self);
             return Err(e);
@@ -392,9 +477,17 @@ impl Connections {
             return Err("this connection still holds data: delete its buckets first (queued deletes finish within minutes)".into());
         }
         self.stores.remove(id);
+        self.pools.write().expect("pools lock").remove(&Some(id));
         let cfg: Value = serde_json::from_str(&profile.config).unwrap_or_default();
         match profile.kind.as_str() {
-            "telegram" => remove_session(&self.dir.join(cfg["session"].as_str().unwrap_or_default())),
+            "telegram" => {
+                remove_session(&self.dir.join(cfg["session"].as_str().unwrap_or_default()));
+                for (_, session) in self.helpers(Some(id)).await.unwrap_or_default() {
+                    remove_session(&self.dir.join(session));
+                }
+                // IDs can be reused by the next connection: it must not inherit these bots.
+                let _ = self.meta.set_setting(&helpers_key(Some(id)), "[]").await;
+            }
             "rclone" => {
                 if let Ok(password) = self.rclone_password() {
                     let _ = run(rclone(&self.rclone_config(), &password).args(["config", "delete", &Self::remote(id)])).await;
